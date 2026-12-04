@@ -34,11 +34,18 @@ sudo nmap --script-updatedb
 nmap --script dnp3-info -p 20000 <host>
 ```
 
+The outstation is often on a nonstandard port. Point the script at that port
+and it still runs:
+
+```
+nmap --script dnp3-info -p <port> <host>
+```
+
 The sweep covers addresses 0-255 by default. Raise it for an outstation that
 stays quiet and uses a higher address:
 
 ```
-nmap --script dnp3-info --script-args dnp3-info.max=1300 -p 20000 <host>
+nmap --script dnp3-info --script-args dnp3-info.max=1300 -p <port> <host>
 ```
 
 #### Example output
