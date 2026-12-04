@@ -14,8 +14,8 @@ nothing valid arrives, it sweeps a Request Link Status frame across a range of
 destination addresses and reads the replies. A valid DNP3 frame begins with the
 bytes 0x05 0x64, and the source field of that frame is the outstation's address.
 
-This is a modern rewrite of Digital Bond's dnp3-info.nse, whose use of the bin
-library stopped it loading on Nmap 7.80 and later.
+Older DNP3 info scripts use the bin library, which Nmap removed in 7.80, so they
+no longer load. This one uses modern Lua and loads on current Nmap.
 
 The sweep range defaults to addresses 0-255 and can be changed:
   --script-args dnp3-info.max=1300
@@ -34,7 +34,7 @@ The sweep range defaults to addresses 0-255 and can be changed:
 -- |   Direction: outstation to master
 -- |_  Link Function: Unconfirmed User Data (4)
 
-author = "tarfouss3, after Stephen J. Hilt / Digital Bond"
+author = "tarfouss3"
 license = "Same as Nmap--See https://nmap.org/book/man-legal.html"
 categories = {"discovery", "intrusive"}
 

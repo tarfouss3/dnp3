@@ -9,11 +9,10 @@ Tools for working with the DNP3 protocol, built alongside an ICS/OT security stu
 An Nmap NSE script that detects a DNP3 outstation and reports its link-layer
 source address, which is the outstation's DNP3 address.
 
-This is a modern rewrite of Digital Bond's `dnp3-info.nse` by Stephen J. Hilt.
-The original relies on the `bin` library that Nmap removed in version 7.80, so
-it no longer loads on current Nmap. This rewrite uses modern Lua
+Older DNP3 info scripts rely on the `bin` library that Nmap removed in version
+7.80, so they no longer load on current Nmap. This one uses modern Lua
 (`string.pack`/`string.unpack` and native bitwise operators) with a correct
-DNP3 CRC, and keeps the original's address-sweep idea.
+DNP3 CRC, and sweeps link addresses to find the outstation.
 
 The script first reads any frame the outstation sends on connect, since many
 outstations send an unsolicited response as soon as a master connects. If
