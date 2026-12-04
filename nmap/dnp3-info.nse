@@ -2,31 +2,41 @@ local nmap = require "nmap"
 local shortport = require "shortport"
 local stdnse = require "stdnse"
 local string = require "string"
+local table = require "table"
 
 description = [[
-Detects a DNP3 outstation and reports its link-layer source address.
+Detects a DNP3 outstation and reports its link-layer source address, which is
+the outstation's DNP3 address.
 
-The script opens a TCP connection and reads the frame the outstation sends.
-Many outstations send an unsolicited response as soon as a master connects.
-If none arrives, the script sends a Request Link Status frame and reads the
-reply. A valid DNP3 frame starts with the bytes 0x05 0x64, and the source
-field of that frame is the outstation's DNP3 address.
+The script first reads any frame the outstation sends on connect, since many
+outstations send an unsolicited response as soon as a master connects. If
+nothing valid arrives, it sweeps a Request Link Status frame across a range of
+destination addresses and reads the replies. A valid DNP3 frame begins with the
+bytes 0x05 0x64, and the source field of that frame is the outstation's address.
+
+This is a modern rewrite of Digital Bond's dnp3-info.nse, whose use of the bin
+library stopped it loading on Nmap 7.80 and later.
+
+The sweep range defaults to addresses 0-255 and can be changed:
+  --script-args dnp3-info.max=1300
 ]]
 
 ---
 -- @usage nmap --script dnp3-info -p 20000 <host>
+-- @args dnp3-info.max Highest link address to sweep (default 255).
 --
 -- @output
 -- PORT      STATE SERVICE
 -- 20000/tcp open  dnp3
 -- | dnp3-info:
--- |   Source Address: 1207
+-- |   Source Address: 10
 -- |   Destination Address: 1
--- |_  Function: Unsolicited Response
+-- |   Direction: outstation to master
+-- |_  Link Function: Unconfirmed User Data (4)
 
-author = "HTB Academy ICS/OT"
+author = "tarfouss3, after Stephen J. Hilt / Digital Bond"
 license = "Same as Nmap--See https://nmap.org/book/man-legal.html"
-categories = {"discovery", "safe"}
+categories = {"discovery", "intrusive"}
 
 portrule = shortport.port_or_service(20000, "dnp", "tcp")
 
@@ -42,39 +52,53 @@ local function dnp3_crc(data)
       end
     end
   end
-  crc = (~crc) & 0xFFFF
-  return string.pack("<I2", crc)
+  return string.pack("<I2", (~crc) & 0xFFFF)
 end
 
-local function link_status_request()
-  local header = string.pack("BBBB<I2<I2", 0x05, 0x64, 0x05, 0xC9, 0xFFFF, 0x0000)
-  return header .. dnp3_crc(header:sub(1))
+local function link_status_request(dst)
+  local header = string.pack("BBBB<I2<I2", 0x05, 0x64, 0x05, 0xC9, dst, 0x0000)
+  return header .. dnp3_crc(header)
+end
+
+local function find_frame(buf)
+  if not buf then return nil end
+  local i = buf:find("\x05\x64", 1, true)
+  if i and #buf >= i + 9 then
+    return buf:sub(i, i + 9)
+  end
+  return nil
 end
 
 action = function(host, port)
+  local max = tonumber(stdnse.get_script_args("dnp3-info.max")) or 255
+
   local sock = nmap.new_socket()
   sock:set_timeout(3000)
-
-  local ok, err = sock:connect(host, port)
-  if not ok then
-    stdnse.debug1("connect failed: %s", err)
+  if not sock:connect(host, port) then
     return nil
   end
 
-  local status, response = sock:receive_bytes(10)
-  if not status or response:sub(1, 2) ~= "\x05\x64" then
-    sock:send(link_status_request())
-    status, response = sock:receive_bytes(10)
+  local _, response = sock:receive_bytes(10)
+
+  if not find_frame(response) then
+    local probe = {}
+    for d = 0, max do
+      probe[#probe + 1] = link_status_request(d)
+    end
+    sock:send(table.concat(probe))
+    local _, reply = sock:receive_bytes(10)
+    response = (response or "") .. (reply or "")
   end
   sock:close()
 
-  if not status or response:sub(1, 2) ~= "\x05\x64" then
+  local frame = find_frame(response)
+  if not frame then
     return nil
   end
 
-  local ctrl = response:byte(4)
-  local dst = string.unpack("<I2", response, 5)
-  local src = string.unpack("<I2", response, 7)
+  local ctrl = frame:byte(4)
+  local dst = string.unpack("<I2", frame, 5)
+  local src = string.unpack("<I2", frame, 7)
 
   port.version.name = "dnp3"
   port.version.product = "DNP3 outstation"

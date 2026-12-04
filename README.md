@@ -9,16 +9,18 @@ Tools for working with the DNP3 protocol, built alongside an ICS/OT security stu
 An Nmap NSE script that detects a DNP3 outstation and reports its link-layer
 source address, which is the outstation's DNP3 address.
 
-Digital Bond's original `dnp3-info.nse` relies on the `bin` library that Nmap
-removed in version 7.80, so it no longer loads on current Nmap. This is a clean
-rewrite using modern Lua (`string.pack`/`string.unpack` and native bitwise
-operators) with a correct DNP3 CRC.
+This is a modern rewrite of Digital Bond's `dnp3-info.nse` by Stephen J. Hilt.
+The original relies on the `bin` library that Nmap removed in version 7.80, so
+it no longer loads on current Nmap. This rewrite uses modern Lua
+(`string.pack`/`string.unpack` and native bitwise operators) with a correct
+DNP3 CRC, and keeps the original's address-sweep idea.
 
-The script opens a TCP connection and reads the frame the outstation sends.
-Many outstations send an unsolicited response as soon as a master connects. If
-none arrives, the script sends a `Request Link Status` frame and reads the
-reply. A valid DNP3 frame begins with the bytes `05 64`, and the source field
-of that frame is the outstation's address.
+The script first reads any frame the outstation sends on connect, since many
+outstations send an unsolicited response as soon as a master connects. If
+nothing valid arrives, it sweeps a `Request Link Status` frame across a range
+of destination addresses and reads the replies. A valid DNP3 frame begins with
+the bytes `05 64`, and the source field of that frame is the outstation's
+address.
 
 #### Install
 
@@ -31,6 +33,13 @@ sudo nmap --script-updatedb
 
 ```
 nmap --script dnp3-info -p 20000 <host>
+```
+
+The sweep covers addresses 0-255 by default. Raise it for an outstation that
+stays quiet and uses a higher address:
+
+```
+nmap --script dnp3-info --script-args dnp3-info.max=1300 -p 20000 <host>
 ```
 
 #### Example output
