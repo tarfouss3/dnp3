@@ -38,7 +38,15 @@ author = "tarfouss3"
 license = "Same as Nmap--See https://nmap.org/book/man-legal.html"
 categories = {"discovery", "intrusive"}
 
-portrule = shortport.port_or_service(20000, "dnp", "tcp")
+-- Runs on TCP port 20000 or a service named "dnp" by default. For a DNP3
+-- outstation on a nonstandard port, point the script at that port with -p and
+-- it will still run.
+portrule = function(host, port)
+  if port.protocol ~= "tcp" or port.state ~= "open" then
+    return false
+  end
+  return true
+end
 
 local function dnp3_crc(data)
   local crc = 0
