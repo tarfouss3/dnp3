@@ -93,6 +93,10 @@ at a time, so a scan can disconnect a master that is already talking to them.
 Fill in the connection bar and press **Connect**. With *Integrity poll on
 connect* ticked, the points appear straight away.
 
+The lamp next to the button is amber while only the TCP connection is up, and
+turns green when the first DNP3 frame from the outstation arrives. A port that
+accepts the connection but never speaks DNP3 stays amber.
+
 If the outstation address is wrong, the outstation still talks but the master
 ignores it. dnp3-master notices the mismatch and tells you which address the
 replies are coming from.
@@ -104,6 +108,14 @@ An outstation sets the `DEVICE_RESTART` indication when it starts and keeps it
 set until a master clears it. **Clear Restart** sends that WRITE, to bit 7 of
 the internal indications (`g80v1`).
 
+When the outstation answers a request with `NO_FUNC_CODE_SUPPORT`,
+`OBJECT_UNKNOWN` or `PARAMETER_ERROR`, it has refused it. dnp3-master says so,
+so that, for example, Enable Unsolicited on an outstation that does not allow
+it is not mistaken for a success.
+
+An idle outstation checks the link with a Request Link Status. dnp3-master
+answers it with Link Status, and both frames show in the frame view.
+
 ### Find Address
 
 Press **Find Address** before connecting.
@@ -114,6 +126,9 @@ Press **Find Address** before connecting.
    range and waits for the one that answers.
 
 ![Find Address](docs/find-address.png)
+
+While a search runs the button reads **Stop**. Closing the dialog stops the
+search as well, and Connect stays disabled until it has ended.
 
 The whole search is visible in the frame view: every Request Link Status that
 went out, and the one Link Status that came back.

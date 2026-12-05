@@ -626,12 +626,14 @@ class DetailPanel(QSplitter):
 
 class FindAddressDialog(QDialog):
     start = pyqtSignal(int, int)
+    stop = pyqtSignal()
     use_address = pyqtSignal(int)
 
     def __init__(self, theme: Theme, target: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.theme = theme
         self.address: int | None = None
+        self.running = False
         self.setWindowTitle("Find Outstation Address")
         self.setMinimumWidth(580)
         intro = QLabel(
@@ -680,10 +682,18 @@ class FindAddressDialog(QDialog):
         self.close_button.clicked.connect(self.reject)
 
     def _search(self) -> None:
+        if self.running:
+            self.search.setEnabled(False)
+            self.status.setText("Stopping...")
+            self.stop.emit()
+            return
         low, high = sorted((self.low.value(), self.high.value()))
         self.address = None
-        self.search.setEnabled(False)
+        self.running = True
+        self.search.setText("Stop")
         self.use.setEnabled(False)
+        self.low.setEnabled(False)
+        self.high.setEnabled(False)
         self.status.setStyleSheet("")
         self.status.setText("Starting...")
         self.start.emit(low, high)
@@ -694,13 +704,19 @@ class FindAddressDialog(QDialog):
             self.accept()
 
     def progress(self, text: str) -> None:
-        self.status.setText(text + "...")
+        if self.running:
+            self.status.setText(text + "...")
 
     def finished_search(self, result) -> None:
+        self.running = False
+        self.search.setText("Search")
         self.search.setEnabled(True)
+        self.low.setEnabled(True)
+        self.high.setEnabled(True)
         self.address = result.address
         if result.address is None:
-            self.status.setStyleSheet(f"color: {self.theme.error.name()};")
+            stopped = result.detail == "Stopped."
+            self.status.setStyleSheet("" if stopped else f"color: {self.theme.error.name()};")
             self.status.setText(result.detail)
             return
         self.status.setStyleSheet(f"color: {self.theme.ok.name()};")

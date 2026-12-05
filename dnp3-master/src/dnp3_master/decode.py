@@ -550,11 +550,12 @@ class FrameSplitter:
             if start:
                 self.discarded += start
                 del self.buffer[:start]
-            if len(self.buffer) < 3:
+            if len(self.buffer) < HEADER_LEN:
                 break
-            if self.buffer[2] < 5:
-                self.discarded += 2
-                del self.buffer[:2]
+            header_crc = self.buffer[8] | (self.buffer[9] << 8)
+            if self.buffer[2] < 5 or crc16(bytes(self.buffer[:8])) != header_crc:
+                self.discarded += 1
+                del self.buffer[:1]
                 continue
             size = frame_length(self.buffer[2])
             if len(self.buffer) < size:

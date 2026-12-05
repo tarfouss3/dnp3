@@ -92,3 +92,44 @@ def test_connection_failures_read_plainly():
     except RuntimeError as outer:
         assert failure_reason(outer) == "connection refused"
     assert failure_reason(RuntimeError("something else")) == "something else"
+
+
+def test_splitter_resyncs_through_junk_that_contains_start_bytes():
+    import random
+
+    random.seed(7)
+    good = [
+        build_link_frame(0x44, 1, 10, bytes([0xC0, 0xC0 | (i % 16), 0x81, 0, 0, 30, 1, 0, 0, 0, 1]) + i.to_bytes(4, "little"))
+        for i in range(400)
+    ]
+    stream = bytearray()
+    for frame in good:
+        if random.random() < 0.4:
+            junk = bytes(random.getrandbits(8) for _ in range(random.randint(1, 40)))
+            if random.random() < 0.5:
+                junk += b"\x05\x64" + bytes([random.randint(5, 255)])
+            stream += junk
+        stream += frame
+    splitter = FrameSplitter()
+    out = []
+    for offset in range(0, len(stream), 97):
+        out += splitter.feed(bytes(stream[offset : offset + 97]))
+    assert out == good
+    assert splitter.discarded == len(stream) - sum(len(frame) for frame in good)
+
+
+def test_splitter_drops_a_frame_whose_header_crc_is_wrong():
+    broken = bytearray(NULL_UNSOLICITED)
+    broken[4] ^= 0xFF
+    splitter = FrameSplitter()
+    assert splitter.feed(bytes(broken) + NULL_UNSOLICITED) == [NULL_UNSOLICITED]
+    assert splitter.discarded == len(broken)
+
+
+def test_link_status_reply_is_a_secondary_frame_from_the_master():
+    frame = FrameDecoder().decode("tx", build_link_frame(0x8B, 10, 1), 0.0)
+    assert frame.link_function == "LINK_STATUS"
+    assert (frame.source, frame.destination) == (1, 10)
+    control = next(node for node in frame.tree[0].children if node.name == "Control")
+    shown = {child.name: child.value.split(" ")[0] for child in control.children}
+    assert (shown["DIR"], shown["PRM"]) == ("1", "0")

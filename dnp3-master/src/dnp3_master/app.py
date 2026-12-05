@@ -56,6 +56,8 @@ class MainWindow(QMainWindow):
         self.dialog: FindAddressDialog | None = None
         self.discover_dialog: DiscoverDialog | None = None
         self.busy = False
+        self.searching = False
+        self.alive = False
         self.state = DISCONNECTED
         self.tx = 0
         self.rx = 0
@@ -238,6 +240,8 @@ class MainWindow(QMainWindow):
         self.engine.iin_changed.connect(self._iin_changed)
         self.engine.discovery_progress.connect(self._discovery_progress)
         self.engine.discovery_done.connect(self._discovery_done)
+        self.engine.scan_done.connect(self._scan_done)
+        self.engine.answered.connect(self._answered)
 
         self._load_settings()
         self._apply_state(DISCONNECTED)
@@ -271,6 +275,8 @@ class MainWindow(QMainWindow):
         return self.host.text().strip() or "127.0.0.1", self.port.value()
 
     def _toggle_connection(self) -> None:
+        if self.state == DISCONNECTED and self.searching:
+            return
         if self.state == DISCONNECTED:
             host, port = self._target()
             self.banner_box.hide()
@@ -308,18 +314,37 @@ class MainWindow(QMainWindow):
 
     def _apply_state(self, state: str) -> None:
         self.state = state
+        if state != CONNECTED:
+            self.alive = False
         connected = state == CONNECTED
-        idle = state == DISCONNECTED
+        idle = state == DISCONNECTED and not self.searching
         for widget in (self.host, self.port, self.master, self.outstation):
             widget.setEnabled(idle)
         self.find.setEnabled(idle)
         self.discover.setEnabled(idle)
-        self.connect_button.setEnabled(state != CONNECTING)
+        self.connect_button.setEnabled(connected or idle)
         self.connect_button.setText("Disconnect" if connected else "Connecting..." if state == CONNECTING else "Connect")
-        color = self.theme.ok if connected else self.theme.warn if state == CONNECTING else self.theme.muted
+        if connected and self.alive:
+            color, tip = self.theme.ok, "Connected, the outstation is answering"
+        elif connected:
+            color, tip = self.theme.warn, "TCP connected, no DNP3 frame from the outstation yet"
+        elif state == CONNECTING:
+            color, tip = self.theme.warn, "Connecting"
+        else:
+            color, tip = self.theme.muted, "Searching" if self.searching else "Disconnected"
         self.lamp.setStyleSheet(f"background-color: {color.name()}; border-radius: 6px;")
-        self.lamp.setToolTip(state.title())
+        self.lamp.setToolTip(tip)
         self._apply_busy()
+
+    def _answered(self, alive: bool, text: str) -> None:
+        self.alive = alive
+        if alive and text and self.state == CONNECTED:
+            self.statusBar().showMessage(text)
+        self._apply_state(self.state)
+
+    def _set_searching(self, searching: bool) -> None:
+        self.searching = searching
+        self._apply_state(self.state)
 
     def _busy_changed(self, busy: bool) -> None:
         self.busy = busy
@@ -345,6 +370,19 @@ class MainWindow(QMainWindow):
             self.rx += 1
         self.counter_label.setText(f"TX {self.tx}   RX {self.rx}")
         self.frames.add_frame(frame)
+        if (
+            frame.direction == "rx"
+            and frame.crc_ok
+            and not frame.valid
+            and self.state == CONNECTED
+            and frame.source == self.outstation.value()
+            and self.banner_box.isHidden()
+        ):
+            self._notice(
+                "warning",
+                f"The outstation sent a response that could not be decoded completely. "
+                f"See frame {self.frames.count} in the frame view.",
+            )
 
     def _frames_cleared(self) -> None:
         self.tx = 0
@@ -376,6 +414,7 @@ class MainWindow(QMainWindow):
         dialog = FindAddressDialog(self.theme, f"{host}:{port}", self)
         self.dialog = dialog
         dialog.start.connect(self._start_find)
+        dialog.stop.connect(self.engine.stop_find)
         dialog.use_address.connect(self.outstation.setValue)
         dialog.finished.connect(self._find_closed)
         dialog.open()
@@ -394,7 +433,11 @@ class MainWindow(QMainWindow):
         dialog.open()
 
     def _start_scan(self, hosts: list, ports: list, low: int, high: int) -> None:
+        self._set_searching(True)
         self.engine.start_scan(hosts, ports, self.master.value(), low, high)
+
+    def _scan_done(self, _summary: str) -> None:
+        self._set_searching(False)
 
     def _use_target(self, host: str, port: int, address) -> None:
         self.host.setText(host)
@@ -414,9 +457,11 @@ class MainWindow(QMainWindow):
     def _start_find(self, low: int, high: int) -> None:
         host, port = self._target()
         self.tabs.setCurrentIndex(0)
+        self._set_searching(True)
         self.engine.find_address(host, port, self.master.value(), low, high)
 
     def _find_closed(self) -> None:
+        self.engine.stop_find()
         self.dialog = None
 
     def _discovery_progress(self, text: str) -> None:
@@ -425,6 +470,7 @@ class MainWindow(QMainWindow):
             self.dialog.progress(text)
 
     def _discovery_done(self, result) -> None:
+        self._set_searching(False)
         if result.address is None:
             self.statusBar().showMessage(result.detail)
         else:

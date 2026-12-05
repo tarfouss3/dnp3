@@ -26,7 +26,7 @@ from .commands import (
     pulse_defaults,
     select_task,
 )
-from .decode import DecodedFrame, FrameDecoder, FrameSplitter, iin_names
+from .decode import IIN2, DecodedFrame, FrameDecoder, FrameSplitter, build_link_frame, iin_names
 from .discovery import failure_reason, probe_dnp3, scan
 
 DISCONNECTED = "disconnected"
@@ -37,6 +37,8 @@ CONNECT_TIMEOUT = 5.0
 RESPONSE_TIMEOUT = 5.0
 IDLE_LISTEN = 0.15
 RESTART_BIT = 7
+LINK_STATUS_REPLY = 0x8B
+REFUSAL_BITS = 0x07
 
 logging.getLogger("dnp3").setLevel(logging.ERROR)
 
@@ -126,6 +128,7 @@ class Engine(QObject):
     iin_changed = pyqtSignal(object)
     discovery_progress = pyqtSignal(str)
     discovery_done = pyqtSignal(object)
+    answered = pyqtSignal(bool, str)
     scan_progress = pyqtSignal(int, int, str)
     scan_hit = pyqtSignal(object)
     scan_done = pyqtSignal(str)
@@ -157,6 +160,11 @@ class Engine(QObject):
         self._scan_stop: asyncio.Event | None = None
         self._auth_seen: str = ""
         self._auth_notified = False
+        self._answered = False
+        self._refused: list[str] = []
+        self._search_task: asyncio.Task | None = None
+        self._searching = False
+        self._replies: set[asyncio.Task] = set()
 
     def _run(self) -> None:
         asyncio.set_event_loop(self._loop)
@@ -231,7 +239,10 @@ class Engine(QObject):
         self._submit(self._command(kind, index, value, mode, analog_type, trip_close, timing))
 
     def find_address(self, host: str, port: int, master: int, low: int, high: int) -> None:
-        self._submit(self._find_address(host, port, master, low, high))
+        self._submit(self._start_find(host, port, master, low, high))
+
+    def stop_find(self) -> None:
+        self._submit(self._stop_find())
 
     def start_scan(self, hosts: list[str], ports: list[int], master: int, low: int, high: int) -> None:
         self._submit(self._scan(hosts, ports, master, low, high))
@@ -241,6 +252,7 @@ class Engine(QObject):
 
     def shutdown(self) -> None:
         asyncio.run_coroutine_threadsafe(self._stop_scan(), self._loop)
+        asyncio.run_coroutine_threadsafe(self._stop_find(), self._loop)
         future = asyncio.run_coroutine_threadsafe(self._disconnect(""), self._loop)
         try:
             future.result(timeout=3)
@@ -267,6 +279,8 @@ class Engine(QObject):
         self.frame_decoded.emit(frame)
         if frame.direction != "rx":
             return
+        if not frame.crc_ok or frame.source is None:
+            return
         self._rx_frames += 1
         if (
             self._state == CONNECTED
@@ -282,10 +296,20 @@ class Engine(QObject):
             )
         if frame.source != self._outstation or frame.destination != self._master_address:
             return
+        if not self._answered:
+            self._answered = True
+            if self._state == CONNECTED:
+                self.answered.emit(True, self._answered_text())
+        if frame.link_function == "REQUEST_LINK_STATUS":
+            self._reply_link_status()
+            return
         app = frame.app
         if app is None or not app.is_response:
             return
         self._on_auth(frame)
+        if not app.uns and app.iin is not None:
+            second = (app.iin >> 8) & REFUSAL_BITS
+            self._refused = [name for bit, name in enumerate(IIN2) if second & (1 << bit)]
         if app.iin is not None and app.iin != self._last_iin:
             self._last_iin = app.iin
             self.iin_changed.emit(iin_names(app.iin))
@@ -294,6 +318,26 @@ class Engine(QObject):
         if frame.measurements:
             source = "Unsolicited" if app.uns else (self._label or "Response")
             self.measurements.emit(list(frame.measurements), source)
+
+    def _answered_text(self) -> str:
+        return (
+            f"Connected to {self._target} as master {self._master_address}. "
+            f"Outstation {self._outstation} is answering."
+        )
+
+    def _reply_link_status(self) -> None:
+        channel = self._channel
+        if channel is None:
+            return
+        frame = build_link_frame(LINK_STATUS_REPLY, self._outstation, self._master_address)
+        task = asyncio.ensure_future(channel.write_all(frame))
+        self._replies.add(task)
+        task.add_done_callback(self._reply_done)
+
+    def _reply_done(self, task: asyncio.Task) -> None:
+        self._replies.discard(task)
+        if not task.cancelled():
+            task.exception()
 
     def _on_auth(self, frame: DecodedFrame) -> None:
         for item in frame.auth:
@@ -315,6 +359,10 @@ class Engine(QObject):
     async def _connect(self, host: str, port: int, master: int, outstation: int, poll: bool) -> None:
         if self._state != DISCONNECTED:
             return
+        if self._searching:
+            self._set_state(DISCONNECTED, "A search is still running. Stop it before connecting.")
+            return
+        self._answered = False
         self._set_state(CONNECTING, f"Connecting to {host}:{port}")
         self._reset_stream()
         self._outstation = outstation
@@ -353,7 +401,15 @@ class Engine(QObject):
             self._set_state(DISCONNECTED, f"Could not connect to {host}:{port}: {failure_reason(exc)}.")
             return
         self._channel = channel
-        self._set_state(CONNECTED, f"Connected to {host}:{port} as master {master}, outstation {outstation}")
+        if self._answered:
+            self._set_state(CONNECTED, self._answered_text())
+            self.answered.emit(True, self._answered_text())
+        else:
+            self._set_state(
+                CONNECTED,
+                f"TCP connected to {host}:{port}. Waiting for a DNP3 frame from outstation {outstation}.",
+            )
+            self.answered.emit(False, "")
         self._idle_task = asyncio.create_task(self._idle())
         if poll:
             await asyncio.sleep(0.4)
@@ -430,13 +486,20 @@ class Engine(QObject):
                 return False
             self.busy_changed.emit(True)
             try:
-                return await self._request(runner, label, call)
+                ok = await self._request(runner, label, call)
+                if ok and self._refused:
+                    self.notice.emit(
+                        "warning",
+                        f"{label}: the outstation refused it with {', '.join(self._refused)}. Nothing was changed.",
+                    )
+                return ok
             finally:
                 self.busy_changed.emit(False)
 
     async def _request(self, runner: MasterTcpRunner, label: str, call) -> bool:
         self._label = label
         self._auth_seen = ""
+        self._refused = []
         try:
             await call(runner)
             return True
@@ -565,22 +628,41 @@ class Engine(QObject):
                 self.busy_changed.emit(False)
         self.command_done.emit(result)
 
-    async def _find_address(self, host: str, port: int, master: int, low: int, high: int) -> None:
+    async def _start_find(self, host: str, port: int, master: int, low: int, high: int) -> None:
         if self._state != DISCONNECTED:
             self.discovery_done.emit(DiscoveryResult(None, "", "Disconnect before searching for the address."))
             return
+        if self._searching:
+            self.discovery_done.emit(DiscoveryResult(None, "", "Another search is still running. Stop it first."))
+            return
+        self._searching = True
+        self._search_task = asyncio.create_task(self._find_address(host, port, master, low, high))
+
+    async def _stop_find(self) -> None:
+        task = self._search_task
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _find_address(self, host: str, port: int, master: int, low: int, high: int) -> None:
         self._reset_stream()
-        result = await probe_dnp3(
-            host,
-            port,
-            master,
-            low,
-            high,
-            on_frame=self.frame_decoded.emit,
-            on_progress=self.discovery_progress.emit,
-            connect_timeout=CONNECT_TIMEOUT,
-        )
-        self.discovery_done.emit(DiscoveryResult(result.address, result.method, result.detail))
+        try:
+            result = await probe_dnp3(
+                host,
+                port,
+                master,
+                low,
+                high,
+                on_frame=self.frame_decoded.emit,
+                on_progress=self.discovery_progress.emit,
+                connect_timeout=CONNECT_TIMEOUT,
+            )
+            found = DiscoveryResult(result.address, result.method, result.detail)
+        except asyncio.CancelledError:
+            found = DiscoveryResult(None, "", "Stopped.")
+        finally:
+            self._searching = False
+            self._search_task = None
+        self.discovery_done.emit(found)
 
     async def _scan(self, hosts: list[str], ports: list[int], master: int, low: int, high: int) -> None:
         if self._state != DISCONNECTED:
@@ -588,6 +670,10 @@ class Engine(QObject):
             return
         if self._scan_stop is not None:
             return
+        if self._searching:
+            self.scan_done.emit("Another search is still running. Stop it first.")
+            return
+        self._searching = True
         self._scan_stop = asyncio.Event()
         try:
             summary = await scan(
@@ -597,6 +683,7 @@ class Engine(QObject):
             summary = f"The scan failed: {exc}"
         finally:
             self._scan_stop = None
+            self._searching = False
         self.scan_done.emit(summary)
 
     async def _stop_scan(self) -> None:
