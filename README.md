@@ -13,9 +13,4 @@ start a pump can be sent by anyone who can reach the outstation.
 | Path | What it is |
 | ---- | ---------- |
 | [`nmap/`](nmap/) | An Nmap NSE script that finds a DNP3 outstation and reports its address. See [`nmap/README.md`](nmap/README.md). |
-
-## Planned
-
-A GUI master tool for DNP3, so an operator can enter a host, port, and address,
-poll an outstation, watch its points and events, and send commands without
-writing Python.
+| [`dnp3-master/`](dnp3-master/) | A desktop GUI DNP3 master. Enter a host, port, and address, poll an outstation, watch its points and events, send commands, and read every frame decoded field by field, without writing Python. See [`dnp3-master/README.md`](dnp3-master/README.md). |
