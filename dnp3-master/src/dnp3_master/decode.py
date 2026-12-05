@@ -167,6 +167,28 @@ PREFIX_CODES = {
 
 CLASS_NAMES = {1: "Class 0", 2: "Class 1", 3: "Class 2", 4: "Class 3"}
 
+GROUP_NAMES = {
+    1: "Binary Input",
+    2: "Binary Input Event",
+    3: "Double-bit Binary Input",
+    4: "Double-bit Binary Input Event",
+    10: "Binary Output Status",
+    11: "Binary Output Event",
+    12: "Binary Output Command",
+    20: "Counter",
+    21: "Frozen Counter",
+    22: "Counter Event",
+    23: "Frozen Counter Event",
+    30: "Analog Input",
+    32: "Analog Input Event",
+    40: "Analog Output Status",
+    41: "Analog Output Command",
+    42: "Analog Output Event",
+    50: "Time and Date",
+    110: "Octet String",
+    111: "Octet String Event",
+}
+
 AUTH_GROUP = 120
 AUTH_OBJECTS = {
     1: "Authentication Challenge",
@@ -513,6 +535,7 @@ class DecodedFrame:
 class FrameSplitter:
     def __init__(self) -> None:
         self.buffer = bytearray()
+        self.discarded = 0
 
     def feed(self, data: bytes) -> list[bytes]:
         self.buffer += data
@@ -521,13 +544,16 @@ class FrameSplitter:
             start = self.buffer.find(START)
             if start < 0:
                 keep = 1 if self.buffer.endswith(b"\x05") else 0
+                self.discarded += len(self.buffer) - keep
                 del self.buffer[: len(self.buffer) - keep]
                 break
             if start:
+                self.discarded += start
                 del self.buffer[:start]
             if len(self.buffer) < 3:
                 break
             if self.buffer[2] < 5:
+                self.discarded += 2
                 del self.buffer[:2]
                 continue
             size = frame_length(self.buffer[2])
@@ -788,8 +814,17 @@ class FrameDecoder:
             raise _Unknown(f"range specifier {range_code} is not supported")
 
         frame.headers.append(self._header_summary(group, variation, range_code, first_index, count))
-        has_data = function != FUNCTION_READ and group != 60 and range_code != 6
+        has_data = function != FUNCTION_READ and group != 60 and range_code != 6 and variation != 0
         if not has_data:
+            width = {1: 1, 2: 2, 3: 4}.get(prefix_code, 0)
+            if width and range_code in (7, 8, 9):
+                indexes = []
+                where: tuple[int, ...] = ()
+                for _ in range(count):
+                    index_bytes, index_raw = cursor.take(width)
+                    indexes.append(int.from_bytes(index_bytes, "little"))
+                    where += index_raw
+                header.add("Indexes", ", ".join(str(i) for i in indexes), where)
             header.raw = tuple(p for p in cursor.positions[start : cursor.offset] if p >= 0)
             return cto
 
@@ -892,9 +927,10 @@ class FrameDecoder:
             status = data[10]
             op = OP_TYPES.get(code & 0x0F, f"UNKNOWN ({code & 0x0F})")
             tcc = TRIP_CLOSE[code >> 6]
-            echo = CommandEcho("crob", index, status, op, group, variation)
+            detail = op if tcc == "NUL" else f"{op} {tcc}"
+            echo = CommandEcho("crob", index, status, detail, group, variation)
             frame.commands.append(echo)
-            node = header.add(f"[{index}]", f"{op}, status {echo.status_text}", index_raw + raw)
+            node = header.add(f"[{index}]", f"{detail}, status {echo.status_text}", index_raw + raw)
             if index_raw:
                 node.add("Index", str(index), index_raw)
             control = node.add("Control code", f"0x{code:02X}", raw[:1])
@@ -1052,6 +1088,8 @@ class FrameDecoder:
     @staticmethod
     def _object_title(group: int, variation: int) -> str:
         key = (group, variation)
+        if variation == 0 and group in GROUP_NAMES:
+            return f"{GROUP_NAMES[group]}, any variation"
         if key in SPECS:
             return SPECS[key].label
         if key in PACKED:

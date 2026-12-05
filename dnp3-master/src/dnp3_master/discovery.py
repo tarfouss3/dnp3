@@ -56,7 +56,8 @@ def local_networks() -> list[tuple[str, str]]:
                 if not local or prefix is None or local.startswith("127."):
                     continue
                 network = ipaddress.ip_interface(f"{local}/{prefix}").network
-                found.append((f"{interface.get('ifname', '?')}  {network}", str(network)))
+                if all(value != str(network) for _, value in found):
+                    found.append((f"{interface.get('ifname', '?')}  {network}", str(network)))
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
     if not found:
@@ -68,8 +69,7 @@ def local_networks() -> list[tuple[str, str]]:
             found.append((f"{network}", str(network)))
         except OSError:
             pass
-    found.append(("This machine  127.0.0.1", "127.0.0.1"))
-    return found
+    return [("This machine  127.0.0.1", "127.0.0.1"), *found]
 
 
 def local_addresses() -> set[str]:
@@ -204,7 +204,17 @@ async def probe_dnp3(
     rx = FrameDecoder()
     tx = FrameDecoder()
 
+    closed = False
+
+    def closed_result() -> Probe:
+        if splitter.discarded:
+            what = f"answered with {splitter.discarded} bytes that are not DNP3 and closed the connection"
+        else:
+            what = "closed the connection without sending a DNP3 frame"
+        return Probe(None, "", f"The service on {host}:{port} {what}, so it is probably not a DNP3 outstation.")
+
     async def receive(timeout: float) -> list[DecodedFrame]:
+        nonlocal closed
         frames: list[DecodedFrame] = []
         deadline = loop.time() + timeout
         while True:
@@ -216,6 +226,7 @@ async def probe_dnp3(
             except TimeoutError:
                 break
             if not data:
+                closed = True
                 break
             now = time.time()
             for raw in splitter.feed(data):
@@ -240,12 +251,21 @@ async def probe_dnp3(
             )
         address = low
         while address <= high:
+            if closed or reader.at_eof() or writer.is_closing():
+                return closed_result()
             last = min(address + SWEEP_BATCH - 1, high)
             progress(f"Sending Request Link Status to addresses {address} to {last}")
             for destination in range(address, last + 1):
+                if writer.is_closing():
+                    break
                 raw = build_link_frame(REQUEST_LINK_STATUS, destination, master)
                 writer.write(raw)
                 emit(tx.decode("tx", raw, time.time()))
+                if destination % 8 == 7:
+                    await asyncio.sleep(0)
+            if writer.is_closing():
+                await receive(0.2)
+                return closed_result()
             await writer.drain()
             frames = await receive(0.3 if last < high else 1.5)
             if frames:
@@ -256,8 +276,17 @@ async def probe_dnp3(
                     f"Address {frame.source} answered Request Link Status with {frame.link_function}.",
                 )
             address = last + 1
-    except (OSError, ConnectionError) as exc:
-        result = Probe(None, "", f"The connection to {host}:{port} failed during the search: {exc}")
+        if closed:
+            return closed_result()
+        if splitter.discarded:
+            result = Probe(
+                None,
+                "",
+                f"The service on {host}:{port} answered with {splitter.discarded} bytes that are not DNP3, "
+                "so it is probably not a DNP3 outstation.",
+            )
+    except (OSError, ConnectionError):
+        result = closed_result()
     finally:
         writer.close()
         try:

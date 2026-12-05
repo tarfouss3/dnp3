@@ -22,13 +22,14 @@ Python with a window, so the protocol itself is what you look at.
   it, and its event class once that is known. Values update live and flash when
   they change.
 - **Polling.** Integrity Poll (Class 0, 1, 2, 3), Event Poll (Class 1, 2, 3), a
-  poll of any single class, auto poll on an interval, and enable or disable
-  unsolicited responses.
+  poll of any single class, auto poll on an interval, enable or disable
+  unsolicited responses, and Clear Restart.
 - **Event log.** Every event and every unsolicited response.
-- **Commands.** CROB latch and pulse on a binary output, or a setpoint on an
-  analog output as a 16-bit integer, 32-bit integer, float or double, with
-  SELECT then OPERATE or DIRECT OPERATE. The status the outstation returns
-  (SUCCESS, NO_SELECT, NOT_SUPPORTED, ...) is shown.
+- **Commands.** CROB latch and pulse on a binary output, with an optional trip
+  or close code, or a setpoint on an analog output as a 16-bit integer, 32-bit
+  integer, float or double, with SELECT then OPERATE or DIRECT OPERATE. The
+  status the outstation returns (SUCCESS, NO_SELECT, NOT_SUPPORTED, ...) is
+  shown.
 - **Frame view.** The hex of every request and response, decoded down to the
   single object. Select a field and its bytes light up in the hex.
 - **Secure Authentication aware.** Decodes the authentication objects and tells
@@ -96,6 +97,13 @@ If the outstation address is wrong, the outstation still talks but the master
 ignores it. dnp3-master notices the mismatch and tells you which address the
 replies are coming from.
 
+If the port belongs to something that is not DNP3, the message says how many
+bytes came back that are not DNP3, so you know to look at another port.
+
+An outstation sets the `DEVICE_RESTART` indication when it starts and keeps it
+set until a master clears it. **Clear Restart** sends that WRITE, to bit 7 of
+the internal indications (`g80v1`).
+
 ### Find Address
 
 Press **Find Address** before connecting.
@@ -161,7 +169,12 @@ view, in the last byte of the object the outstation echoes back.
 A setpoint is sent in the data type you choose. A value with a fraction is
 refused for an integer type instead of being rounded, so what you typed is what
 the outstation receives. Pulse On uses an on time of 1000 ms and Pulse Off an
-off time of 1000 ms.
+off time of 1000 ms. **Trip or close** sets the trip close code of the control
+block, which breaker style outputs use together with a pulse.
+
+SELECT and OPERATE are sent back to back. An auto poll that falls due in
+between waits until the pair is done, because an outstation drops a select as
+soon as it receives any other request.
 
 ### Events
 

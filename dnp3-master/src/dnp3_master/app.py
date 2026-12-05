@@ -128,6 +128,10 @@ class MainWindow(QMainWindow):
         self.unsol_on.setToolTip("Ask the outstation to report events on its own")
         self.unsol_off = QPushButton("Disable Unsolicited")
         self.unsol_off.setToolTip("Ask the outstation to stop reporting events on its own")
+        self.clear_restart = QPushButton("Clear Restart")
+        self.clear_restart.setToolTip(
+            "WRITE 0 to IIN bit 7. An outstation sets DEVICE_RESTART when it starts and keeps it until a master clears it."
+        )
         self.poll_on_connect = QCheckBox("Integrity poll on connect")
         self.poll_on_connect.setChecked(True)
 
@@ -143,6 +147,8 @@ class MainWindow(QMainWindow):
         polling.addWidget(_separator())
         polling.addWidget(self.unsol_on)
         polling.addWidget(self.unsol_off)
+        polling.addWidget(_separator())
+        polling.addWidget(self.clear_restart)
         polling.addStretch(1)
         polling.addWidget(self.poll_on_connect)
 
@@ -213,6 +219,7 @@ class MainWindow(QMainWindow):
         self.auto_interval.valueChanged.connect(self._auto_changed)
         self.unsol_on.clicked.connect(lambda: self.engine.set_unsolicited(True))
         self.unsol_off.clicked.connect(lambda: self.engine.set_unsolicited(False))
+        self.clear_restart.clicked.connect(self.engine.clear_restart)
         self.banner_close.clicked.connect(self.banner_box.hide)
         self.host.returnPressed.connect(self._toggle_connection)
         self.command.send.connect(self.engine.send_command)
@@ -320,7 +327,15 @@ class MainWindow(QMainWindow):
 
     def _apply_busy(self) -> None:
         ready = self.state == CONNECTED and not self.busy
-        for widget in (self.integrity, self.event, self.class_poll, self.unsol_on, self.unsol_off, self.command.button):
+        for widget in (
+            self.integrity,
+            self.event,
+            self.class_poll,
+            self.unsol_on,
+            self.unsol_off,
+            self.clear_restart,
+            self.command.button,
+        ):
             widget.setEnabled(ready)
 
     def _frame(self, frame) -> None:
@@ -418,13 +433,32 @@ class MainWindow(QMainWindow):
             self.dialog.finished_search(result)
 
 
+def _bounded(name: str, low: int, high: int):
+    def parse(text: str) -> int:
+        try:
+            value = int(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"{name} must be a whole number, not {text!r}") from None
+        if not low <= value <= high:
+            raise argparse.ArgumentTypeError(f"{name} must be between {low} and {high}, not {value}")
+        return value
+
+    return parse
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="dnp3-master", description="Desktop GUI DNP3 master.")
     parser.add_argument("--version", action="version", version=f"dnp3-master {__version__}")
     parser.add_argument("--host", help="outstation host or IP address")
-    parser.add_argument("--port", type=int, help="outstation TCP port (default 20000)")
-    parser.add_argument("--master", type=int, help="master address (default 1)")
-    parser.add_argument("--outstation", type=int, help="outstation address (default 10)")
+    parser.add_argument("--port", type=_bounded("the port", 1, 65535), help="outstation TCP port (default 20000)")
+    parser.add_argument(
+        "--master", type=_bounded("the master address", 0, MAX_ADDRESS), help="master address (default 1)"
+    )
+    parser.add_argument(
+        "--outstation",
+        type=_bounded("the outstation address", 0, MAX_ADDRESS),
+        help="outstation address (default 10)",
+    )
     args, qt_args = parser.parse_known_args()
 
     app = QApplication([sys.argv[0], *qt_args])

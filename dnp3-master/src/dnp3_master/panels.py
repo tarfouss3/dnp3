@@ -206,7 +206,7 @@ class _IndexItem(QTreeWidgetItem):
 
 
 class CommandPanel(QGroupBox):
-    send = pyqtSignal(str, int, object, str, str)
+    send = pyqtSignal(str, int, object, str, str, str)
 
     def __init__(self, theme: Theme) -> None:
         super().__init__("Command")
@@ -219,9 +219,14 @@ class CommandPanel(QGroupBox):
         self.operation = QComboBox()
         for name in ("LATCH_ON", "LATCH_OFF", "PULSE_ON", "PULSE_OFF"):
             self.operation.addItem(name.replace("_", " ").title(), name)
+        self.trip_close = QComboBox()
+        self.trip_close.addItem("None", "NUL")
+        self.trip_close.addItem("Close", "CLOSE")
+        self.trip_close.addItem("Trip", "TRIP")
+        self.trip_close.setToolTip("The trip close code of the control block, used by breaker style outputs")
         self.value = QDoubleSpinBox()
         self.value.setRange(-1e12, 1e12)
-        self.value.setDecimals(3)
+        self.value.setDecimals(6)
         self.analog_type = QComboBox()
         self.analog_type.addItem("32-bit integer (g41v1)", "int32")
         self.analog_type.addItem("16-bit integer (g41v2)", "int16")
@@ -238,6 +243,7 @@ class CommandPanel(QGroupBox):
         self.form.addRow("Type", self.kind)
         self.form.addRow("Index", self.index)
         self.form.addRow("Operation", self.operation)
+        self.form.addRow("Trip or close", self.trip_close)
         self.form.addRow("Value", self.value)
         self.form.addRow("Data type", self.analog_type)
         self.form.addRow("Mode", self.mode)
@@ -253,6 +259,7 @@ class CommandPanel(QGroupBox):
     def _kind_changed(self) -> None:
         analog = self.kind.currentData() == "analog"
         self.form.setRowVisible(self.operation, not analog)
+        self.form.setRowVisible(self.trip_close, not analog)
         self.form.setRowVisible(self.value, analog)
         self.form.setRowVisible(self.analog_type, analog)
 
@@ -261,7 +268,14 @@ class CommandPanel(QGroupBox):
         value = self.value.value() if kind == "analog" else self.operation.currentData()
         self.result.setStyleSheet(f"color: {self.theme.muted.name()};")
         self.result.setText("Waiting for the outstation...")
-        self.send.emit(kind, self.index.value(), value, self.mode.currentData(), self.analog_type.currentData())
+        self.send.emit(
+            kind,
+            self.index.value(),
+            value,
+            self.mode.currentData(),
+            self.analog_type.currentData(),
+            self.trip_close.currentData(),
+        )
 
     def select_point(self, kind: str, index: int) -> None:
         if kind == "bo":
@@ -291,12 +305,13 @@ class FramesPanel(QWidget):
         super().__init__()
         self.theme = theme
         self.count = 0
-        self.following = True
+        self.auto_selecting = False
         self.tree = _tree(["#", "Time", "Dir", "Src", "Dst", "Bytes", "Summary"])
         for column, width in enumerate((52, 96, 46, 52, 52, 50)):
             self.tree.setColumnWidth(column, width)
         self.auto_scroll = QCheckBox("Follow newest")
         self.auto_scroll.setChecked(True)
+        self.auto_scroll.setToolTip("Select each new frame as it arrives. Selecting a frame yourself turns this off.")
         self.clear_button = QPushButton("Clear")
         self.info = QLabel("")
         self.info.setStyleSheet(f"color: {theme.muted.name()};")
@@ -311,12 +326,15 @@ class FramesPanel(QWidget):
         layout.addLayout(bar)
         layout.addWidget(self.tree)
         self.tree.itemSelectionChanged.connect(self._selected)
+        self.tree.itemPressed.connect(self._pressed)
         self.clear_button.clicked.connect(self.clear)
+
+    def _pressed(self, *_) -> None:
+        self.auto_scroll.setChecked(False)
 
     def clear(self) -> None:
         self.tree.clear()
         self.count = 0
-        self.following = True
         self.info.setText("")
         self.cleared.emit()
 
@@ -350,9 +368,9 @@ class FramesPanel(QWidget):
         self.info.setText(f"{self.count} frames")
         if self.auto_scroll.isChecked():
             self.tree.scrollToBottom()
-            if not self.tree.selectedItems() or self.following:
-                self.following = True
-                self.tree.setCurrentItem(item)
+            self.auto_selecting = True
+            self.tree.setCurrentItem(item)
+            self.auto_selecting = False
 
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
@@ -363,8 +381,8 @@ class FramesPanel(QWidget):
         items = self.tree.selectedItems()
         if not items:
             return
-        last = self.tree.topLevelItem(self.tree.topLevelItemCount() - 1)
-        self.following = items[0] is last
+        if not self.auto_selecting:
+            self.auto_scroll.setChecked(False)
         self.frame_selected.emit(items[0].data(0, ROLE))
 
 
@@ -554,7 +572,7 @@ class DetailPanel(QSplitter):
                 cells.append(f'<span style="{style}">{text}</span>' if style else text)
                 if position - start == 7:
                     cells.append("")
-            gap = " " * ((16 - len(chunk)) * 3 + (1 if len(chunk) <= 8 else 0))
+            gap = " " * ((16 - len(chunk)) * 3 + (1 if len(chunk) < 8 else 0))
             ascii_text = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
             lines.append(
                 f'<span style="color:{offset_color};">{start:04X}</span>  '
@@ -806,7 +824,21 @@ class DiscoverDialog(QDialog):
         color = self.theme.ok if hit.confirmed else self.theme.muted
         for column in range(4):
             item.setForeground(column, QBrush(color))
-        self.results.addTopLevelItem(item)
+        key = self._order(hit)
+        position = 0
+        while position < self.results.topLevelItemCount():
+            if self._order(self.results.topLevelItem(position).data(0, ROLE)) > key:
+                break
+            position += 1
+        self.results.insertTopLevelItem(position, item)
+
+    @staticmethod
+    def _order(hit) -> tuple:
+        try:
+            host = tuple(int(part) for part in hit.host.split("."))
+        except ValueError:
+            host = (999, hit.host)
+        return (host, hit.port)
 
     def on_done(self, summary: str) -> None:
         self.running = False

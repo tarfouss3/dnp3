@@ -52,8 +52,10 @@ def test_bad_ports_are_refused(text):
         parse_ports(text)
 
 
-def test_local_networks_always_offer_this_machine():
+def test_local_networks_start_with_this_machine_and_do_not_repeat():
     networks = local_networks()
-    assert networks[-1][1] == "127.0.0.1"
-    for _, value in networks:
+    assert networks[0][1] == "127.0.0.1"
+    values = [value for _, value in networks]
+    assert len(values) == len(set(values))
+    for value in values:
         assert parse_targets(value, limit=10**9)

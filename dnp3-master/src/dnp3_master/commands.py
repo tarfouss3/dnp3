@@ -18,6 +18,8 @@ CROB_OPERATIONS = {
     "LATCH_OFF": (4, 0, 0),
 }
 
+TRIP_CLOSE_CODES = {"NUL": 0, "CLOSE": 1, "TRIP": 2}
+
 ANALOG_TYPES = {
     "int32": (1, "<i", "32-bit integer", -(2**31), 2**31 - 1),
     "int16": (2, "<h", "16-bit integer", -(2**15), 2**15 - 1),
@@ -38,10 +40,13 @@ def _prefix(index: int) -> tuple[int, bytes]:
     return LONG_PREFIX, struct.pack("<HH", 1, index)
 
 
-def crob_block(index: int, operation: str) -> ObjectBlock:
+def crob_block(index: int, operation: str, trip_close: str = "NUL") -> ObjectBlock:
     if operation not in CROB_OPERATIONS:
         raise CommandError(f"Unknown operation {operation}.")
+    if trip_close not in TRIP_CLOSE_CODES:
+        raise CommandError(f"Unknown trip close code {trip_close}.")
     code, on_time, off_time = CROB_OPERATIONS[operation]
+    code |= TRIP_CLOSE_CODES[trip_close] << 6
     qualifier, prefix = _prefix(index)
     data = prefix + struct.pack("<BBIIB", code, 1, on_time, off_time, 0)
     return ObjectBlock(header=ObjectHeader(group=CROB_GROUP, variation=1, qualifier=qualifier), data=data)

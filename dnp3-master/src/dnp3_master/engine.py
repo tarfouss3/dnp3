@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import socket
 import threading
 import time
 from dataclasses import dataclass, field
 
-from dnp3.application.builder import build_all_objects_request
+from dnp3.application.builder import build_all_objects_request, build_write_request
+from dnp3.application.fragment import ObjectBlock
+from dnp3.application.qualifiers import ObjectHeader
 from dnp3.core.enums import FunctionCode
 from dnp3.master import DefaultSOEHandler, Master, MasterConfig, MasterTcpRunner
 from dnp3.master.tcp_runner import LinkError, MasterRunnerError, ResponseTimeoutError
@@ -32,6 +36,35 @@ CONNECTED = "connected"
 CONNECT_TIMEOUT = 5.0
 RESPONSE_TIMEOUT = 5.0
 IDLE_LISTEN = 0.15
+RESTART_BIT = 7
+
+logging.getLogger("dnp3").setLevel(logging.ERROR)
+
+
+def failure_reason(exc: BaseException) -> str:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ConnectionRefusedError):
+            return "connection refused"
+        if isinstance(current, socket.gaierror):
+            return "the host name could not be resolved"
+        if isinstance(current, TimeoutError):
+            return "no answer, the connection timed out"
+        current = current.__cause__ or current.__context__
+    text = str(exc)
+    for needle, reason in (
+        ("Errno 111", "connection refused"),
+        ("Errno 113", "no route to the host"),
+        ("Errno 101", "the network is unreachable"),
+        ("Errno -2", "the host name could not be resolved"),
+        ("Errno -3", "the host name could not be resolved"),
+        ("timed out", "no answer, the connection timed out"),
+    ):
+        if needle in text:
+            return reason
+    return text or type(exc).__name__
 
 
 @dataclass
@@ -139,6 +172,9 @@ class Engine(QObject):
         self._auto_kind = "event"
         self._label = ""
         self._outstation = 10
+        self._master_address = 1
+        self._target = ""
+        self._rx_frames = 0
         self._warned: set[int] = set()
         self._decoder = FrameDecoder()
         self._splitters = {"tx": FrameSplitter(), "rx": FrameSplitter()}
@@ -186,6 +222,16 @@ class Engine(QObject):
         request = build_all_objects_request(FunctionCode.READ, 60, 1, seq=runner.master.next_request_sequence())
         return runner.request(request)
 
+    def clear_restart(self) -> None:
+        self._submit(self._exchange("Clear restart", self._write_restart))
+
+    def _write_restart(self, runner: MasterTcpRunner):
+        block = ObjectBlock(
+            header=ObjectHeader(group=80, variation=1, qualifier=0x00),
+            data=bytes([RESTART_BIT, RESTART_BIT, 0x00]),
+        )
+        return runner.request(build_write_request((block,), seq=runner.master.next_request_sequence()))
+
     def set_unsolicited(self, enabled: bool) -> None:
         if enabled:
             self._submit(self._exchange("Enable unsolicited", lambda r: r.enable_unsolicited()))
@@ -195,8 +241,10 @@ class Engine(QObject):
     def set_auto_poll(self, enabled: bool, seconds: float, kind: str) -> None:
         self._submit(self._set_auto_poll(enabled, seconds, kind))
 
-    def send_command(self, kind: str, index: int, value, mode: str, analog_type: str = "int32") -> None:
-        self._submit(self._command(kind, index, value, mode, analog_type))
+    def send_command(
+        self, kind: str, index: int, value, mode: str, analog_type: str = "int32", trip_close: str = "NUL"
+    ) -> None:
+        self._submit(self._command(kind, index, value, mode, analog_type, trip_close))
 
     def find_address(self, host: str, port: int, master: int, low: int, high: int) -> None:
         self._submit(self._find_address(host, port, master, low, high))
@@ -235,6 +283,7 @@ class Engine(QObject):
         self.frame_decoded.emit(frame)
         if frame.direction != "rx":
             return
+        self._rx_frames += 1
         if (
             self._state == CONNECTED
             and frame.source is not None
@@ -247,6 +296,8 @@ class Engine(QObject):
                 f"Frames are arriving from address {frame.source}, but the outstation address is set to "
                 f"{self._outstation}. The master ignores them. Set the outstation address to {frame.source}.",
             )
+        if frame.source != self._outstation or frame.destination != self._master_address:
+            return
         app = frame.app
         if app is None or not app.is_response:
             return
@@ -283,6 +334,9 @@ class Engine(QObject):
         self._set_state(CONNECTING, f"Connecting to {host}:{port}")
         self._reset_stream()
         self._outstation = outstation
+        self._master_address = master
+        self._target = f"{host}:{port}"
+        self._rx_frames = 0
         self._last_iin = None
         self._auth_seen = ""
         self._auth_notified = False
@@ -312,7 +366,7 @@ class Engine(QObject):
                 pass
             self._runner = None
             self._master = None
-            self._set_state(DISCONNECTED, f"Could not connect to {host}:{port}: {exc or type(exc).__name__}")
+            self._set_state(DISCONNECTED, f"Could not connect to {host}:{port}: {failure_reason(exc)}.")
             return
         self._channel = channel
         self._set_state(CONNECTED, f"Connected to {host}:{port} as master {master}, outstation {outstation}")
@@ -362,12 +416,26 @@ class Engine(QObject):
                         return
             await asyncio.sleep(0.05)
 
+    def _foreign_bytes(self) -> int:
+        return self._splitters["rx"].discarded if self._rx_frames == 0 else 0
+
     async def _link_lost(self, exc: Exception) -> None:
         if self._state != CONNECTED:
             return
-        await self._disconnect(
-            f"Connection lost: {exc}. The outstation may have closed it because another master connected."
-        )
+        foreign = self._foreign_bytes()
+        if foreign:
+            text = (
+                f"Connection lost: the service on {self._target} answered with {foreign} bytes that are not DNP3 "
+                "and closed the connection, so this port is probably not a DNP3 outstation."
+            )
+        elif self._rx_frames == 0:
+            text = (
+                f"Connection lost: the service on {self._target} closed the connection without sending a DNP3 "
+                "frame, so this port is probably not a DNP3 outstation."
+            )
+        else:
+            text = "Connection lost: the outstation closed it, possibly because another master connected."
+        await self._disconnect(text)
 
     async def _exchange(self, label: str, call) -> bool:
         runner, lock = self._runner, self._lock
@@ -376,26 +444,37 @@ class Engine(QObject):
         async with lock:
             if self._runner is not runner:
                 return False
-            self._label = label
-            self._auth_seen = ""
             self.busy_changed.emit(True)
             try:
-                await call(runner)
-                return True
-            except ResponseTimeoutError:
-                self.notice.emit("error", self._timeout_text(label))
-                return False
-            except (LinkError, ChannelError, OSError) as exc:
-                await self._link_lost(exc)
-                return False
-            except MasterRunnerError as exc:
-                self.notice.emit("error", f"{label}: {exc}")
-                return False
+                return await self._request(runner, label, call)
             finally:
-                self._label = ""
                 self.busy_changed.emit(False)
 
+    async def _request(self, runner: MasterTcpRunner, label: str, call) -> bool:
+        self._label = label
+        self._auth_seen = ""
+        try:
+            await call(runner)
+            return True
+        except ResponseTimeoutError:
+            self.notice.emit("error", self._timeout_text(label))
+            return False
+        except (LinkError, ChannelError, OSError) as exc:
+            await self._link_lost(exc)
+            return False
+        except MasterRunnerError as exc:
+            self.notice.emit("error", f"{label}: {exc}")
+            return False
+        finally:
+            self._label = ""
+
     def _timeout_text(self, label: str) -> str:
+        foreign = self._foreign_bytes()
+        if foreign:
+            return (
+                f"{label}: no DNP3 response within {RESPONSE_TIMEOUT:g} s. The service on {self._target} answered "
+                f"with {foreign} bytes that are not DNP3, so this port is probably not a DNP3 outstation."
+            )
         if self._auth_seen:
             return (
                 f"{label}: the outstation answered with {self._auth_seen} instead of doing it. "
@@ -432,10 +511,12 @@ class Engine(QObject):
             else:
                 await self._exchange("Auto event poll", lambda r: r.class_poll())
 
-    async def _command(self, kind: str, index: int, value, mode: str, analog_type: str) -> None:
+    async def _command(
+        self, kind: str, index: int, value, mode: str, analog_type: str, trip_close: str = "NUL"
+    ) -> None:
         master = self._master
         if kind == "crob":
-            detail = str(value)
+            detail = str(value) if trip_close == "NUL" else f"{value} {trip_close}"
         else:
             detail = f"{float(value):.15g} as {ANALOG_TYPES[analog_type][2]}"
         result = CommandResult(kind=kind, index=index, detail=detail, mode=mode)
@@ -444,15 +525,23 @@ class Engine(QObject):
             self.command_done.emit(result)
             return
         try:
-            block = crob_block(index, value) if kind == "crob" else analog_block(index, value, analog_type)
+            if kind == "crob":
+                block = crob_block(index, value, trip_close)
+            else:
+                block = analog_block(index, value, analog_type)
         except CommandError as exc:
             result.error = f"Not sent. {exc}"
             self.command_done.emit(result)
             return
 
+        runner, lock = self._runner, self._lock
+
         async def stage(name: str, build) -> bool:
+            if self._runner is not runner:
+                result.error = f"{name}: the connection was lost"
+                return False
             self._echoes = []
-            ok = await self._exchange(f"{name.title()} command", lambda r: r.request(build()))
+            ok = await self._request(runner, f"{name.title()} command", lambda r: r.request(build()))
             if self._auth_seen and not self._echoes:
                 result.stages.append((name, "AUTHENTICATION REQUIRED"))
                 return False
@@ -467,11 +556,16 @@ class Engine(QObject):
             result.stages.append((name, status))
             return status == "SUCCESS"
 
-        if mode == "sbo":
-            if await stage("SELECT", lambda: master.build_select(select_task(block))):
-                await stage("OPERATE", lambda: master.build_operate(operate_task(block)))
-        else:
-            await stage("DIRECT OPERATE", lambda: master.build_direct_operate(direct_operate_task(block)))
+        async with lock:
+            self.busy_changed.emit(True)
+            try:
+                if mode == "sbo":
+                    if await stage("SELECT", lambda: master.build_select(select_task(block))):
+                        await stage("OPERATE", lambda: master.build_operate(operate_task(block)))
+                else:
+                    await stage("DIRECT OPERATE", lambda: master.build_direct_operate(direct_operate_task(block)))
+            finally:
+                self.busy_changed.emit(False)
         self.command_done.emit(result)
 
     async def _find_address(self, host: str, port: int, master: int, low: int, high: int) -> None:
