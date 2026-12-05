@@ -28,6 +28,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from .commands import pulse_defaults
 from .decode import KIND_LABELS, DecodedFrame, Measurement, Node, format_time
 from .discovery import ALL_PORTS, DEFAULT_PORT, MAX_HOSTS, MAX_HOSTS_ALL_PORTS, local_networks, parse_ports, parse_targets
 from .theme import Theme, mono_font
@@ -206,7 +207,7 @@ class _IndexItem(QTreeWidgetItem):
 
 
 class CommandPanel(QGroupBox):
-    send = pyqtSignal(str, int, object, str, str, str)
+    send = pyqtSignal(str, int, object, str, str, str, int, int, int)
 
     def __init__(self, theme: Theme) -> None:
         super().__init__("Command")
@@ -224,6 +225,17 @@ class CommandPanel(QGroupBox):
         self.trip_close.addItem("Close", "CLOSE")
         self.trip_close.addItem("Trip", "TRIP")
         self.trip_close.setToolTip("The trip close code of the control block, used by breaker style outputs")
+        self.on_time = QSpinBox()
+        self.on_time.setRange(0, 2147483647)
+        self.on_time.setSuffix(" ms")
+        self.on_time.setToolTip("How long the output is held on in each pulse")
+        self.off_time = QSpinBox()
+        self.off_time.setRange(0, 2147483647)
+        self.off_time.setSuffix(" ms")
+        self.off_time.setToolTip("How long the output is held off in each pulse")
+        self.count = QSpinBox()
+        self.count.setRange(1, 255)
+        self.count.setToolTip("How many times the pulse is repeated")
         self.value = QDoubleSpinBox()
         self.value.setRange(-1e12, 1e12)
         self.value.setDecimals(6)
@@ -244,6 +256,9 @@ class CommandPanel(QGroupBox):
         self.form.addRow("Index", self.index)
         self.form.addRow("Operation", self.operation)
         self.form.addRow("Trip or close", self.trip_close)
+        self.form.addRow("On time", self.on_time)
+        self.form.addRow("Off time", self.off_time)
+        self.form.addRow("Count", self.count)
         self.form.addRow("Value", self.value)
         self.form.addRow("Data type", self.analog_type)
         self.form.addRow("Mode", self.mode)
@@ -253,13 +268,29 @@ class CommandPanel(QGroupBox):
         layout.addWidget(self.result)
         layout.addStretch(1)
         self.kind.currentIndexChanged.connect(self._kind_changed)
+        self.operation.currentIndexChanged.connect(self._operation_changed)
         self.button.clicked.connect(self._send)
+        self._operation_changed()
+
+    def _is_pulse(self) -> bool:
+        return self.kind.currentData() == "crob" and str(self.operation.currentData()).startswith("PULSE")
+
+    def _operation_changed(self) -> None:
+        if str(self.operation.currentData()).startswith("PULSE"):
+            on_time, off_time = pulse_defaults(self.operation.currentData())
+            self.on_time.setValue(on_time)
+            self.off_time.setValue(off_time)
+            self.count.setValue(1)
         self._kind_changed()
 
     def _kind_changed(self) -> None:
         analog = self.kind.currentData() == "analog"
+        pulse = self._is_pulse()
         self.form.setRowVisible(self.operation, not analog)
         self.form.setRowVisible(self.trip_close, not analog)
+        self.form.setRowVisible(self.on_time, pulse)
+        self.form.setRowVisible(self.off_time, pulse)
+        self.form.setRowVisible(self.count, pulse)
         self.form.setRowVisible(self.value, analog)
         self.form.setRowVisible(self.analog_type, analog)
 
@@ -275,6 +306,9 @@ class CommandPanel(QGroupBox):
             self.mode.currentData(),
             self.analog_type.currentData(),
             self.trip_close.currentData(),
+            self.on_time.value() if self._is_pulse() else -1,
+            self.off_time.value() if self._is_pulse() else -1,
+            self.count.value() if self._is_pulse() else 1,
         )
 
     def select_point(self, kind: str, index: int) -> None:

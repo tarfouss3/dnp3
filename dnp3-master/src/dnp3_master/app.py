@@ -189,7 +189,7 @@ class MainWindow(QMainWindow):
         self.main_split.setStretchFactor(0, 2)
         self.main_split.setStretchFactor(1, 3)
         self.main_split.setSizes([680, 820])
-        left.setSizes([540, 250])
+        left.setSizes([470, 320])
         right.setSizes([250, 540])
 
         central = QWidget()

@@ -6,16 +6,28 @@ import time
 import opendnp3 as o
 
 LATCH = (o.OperationType.LATCH_ON, o.OperationType.LATCH_OFF)
+PULSE = (o.OperationType.PULSE_ON, o.OperationType.PULSE_OFF)
 ANALOG_OUTPUTS = (o.AnalogOutputInt16, o.AnalogOutputInt32, o.AnalogOutputFloat32, o.AnalogOutputDouble64)
-state = {"pump": True, "valve": False, "setpoints": [1450.0, 50.0], "starts": 0}
+state = {"pump": True, "valve": False, "valve_command": 0, "setpoints": [1450.0, 50.0], "starts": 0}
 lock = threading.Lock()
 verbose = False
 
 
 def describe(command):
     if isinstance(command, o.ControlRelayOutputBlock):
-        return f"CROB {command.opType}".replace("OperationType.", "")
+        text = f"CROB {command.opType} tcc {command.tcc}".replace("OperationType.", "").replace("TripCloseCode.", "")
+        return f"{text} on {command.onTimeMS} ms off {command.offTimeMS} ms count {command.count}"
     return f"{type(command).__name__} value {command.value!r}"
+
+
+def pulse(steps, count, command_number):
+    for _ in range(count):
+        for value, milliseconds in steps:
+            with lock:
+                if state["valve_command"] != command_number:
+                    return
+                state["valve"] = value
+            time.sleep(milliseconds / 1000)
 
 
 class Commands(o.ICommandHandler):
@@ -30,7 +42,7 @@ class Commands(o.ICommandHandler):
 
     def check(self, command, index):
         if isinstance(command, o.ControlRelayOutputBlock):
-            ok = index in (0, 1) and command.opType in LATCH
+            ok = (index in (0, 1) and command.opType in LATCH) or (index == 1 and command.opType in PULSE)
         elif isinstance(command, ANALOG_OUTPUTS):
             ok = index in (0, 1)
         else:
@@ -49,6 +61,15 @@ class Commands(o.ICommandHandler):
             print(f"operate index {index}: {describe(command)} -> {status}".replace("CommandStatus.", ""), flush=True)
         if status != o.CommandStatus.SUCCESS:
             return status
+        if isinstance(command, o.ControlRelayOutputBlock) and command.opType in PULSE:
+            first = command.opType == o.OperationType.PULSE_ON
+            steps = [(first, command.onTimeMS if first else command.offTimeMS)]
+            steps.append((not first, command.offTimeMS if first else command.onTimeMS))
+            with lock:
+                state["valve_command"] += 1
+                number = state["valve_command"]
+            threading.Thread(target=pulse, args=(steps, max(command.count, 1), number), daemon=True).start()
+            return status
         with lock:
             if isinstance(command, o.ControlRelayOutputBlock):
                 on = command.opType == o.OperationType.LATCH_ON
@@ -57,6 +78,7 @@ class Commands(o.ICommandHandler):
                         state["starts"] += 1
                     state["pump"] = on
                 else:
+                    state["valve_command"] += 1
                     state["valve"] = on
             else:
                 state["setpoints"][index] = float(command.value)

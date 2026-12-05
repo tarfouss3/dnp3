@@ -168,9 +168,14 @@ view, in the last byte of the object the outstation echoes back.
 
 A setpoint is sent in the data type you choose. A value with a fraction is
 refused for an integer type instead of being rounded, so what you typed is what
-the outstation receives. Pulse On uses an on time of 1000 ms and Pulse Off an
-off time of 1000 ms. **Trip or close** sets the trip close code of the control
-block, which breaker style outputs use together with a pulse.
+the outstation receives.
+
+A latch sets the output and leaves it there. A pulse holds it for a time and
+then lets it go back, and the outstation does the timing itself. For a pulse
+the panel shows **On time**, **Off time** and **Count**. Pulse On is filled in
+with an on time of 1000 ms and Pulse Off with an off time of 1000 ms, once.
+**Trip or close** sets the trip close code of the control block, which breaker
+style outputs use together with a pulse.
 
 SELECT and OPERATE are sent back to back. An auto poll that falls due in
 between waits until the pair is done, because an outstation drops a select as
@@ -215,7 +220,9 @@ one, because no open source outstation with Secure Authentication was available.
 ## Try it without an outstation
 
 `dev/outstation.py` is a small test outstation with three points of each type,
-two controllable outputs and two setpoints. It needs the `yadnp3` package:
+two controllable outputs and two setpoints. Output 0 is a pump that takes a
+latch, and analog input 2 is its speed, which follows setpoint 0. Output 1 is a
+valve that takes a latch or a pulse. It needs the `yadnp3` package:
 
 ```console
 $ python3 -m venv .venv

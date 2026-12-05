@@ -23,6 +23,7 @@ from .commands import (
     crob_block,
     direct_operate_task,
     operate_task,
+    pulse_defaults,
     select_task,
 )
 from .decode import DecodedFrame, FrameDecoder, FrameSplitter, iin_names
@@ -215,9 +216,19 @@ class Engine(QObject):
         self._submit(self._set_auto_poll(enabled, seconds, kind))
 
     def send_command(
-        self, kind: str, index: int, value, mode: str, analog_type: str = "int32", trip_close: str = "NUL"
+        self,
+        kind: str,
+        index: int,
+        value,
+        mode: str,
+        analog_type: str = "int32",
+        trip_close: str = "NUL",
+        on_time: int = -1,
+        off_time: int = -1,
+        count: int = 1,
     ) -> None:
-        self._submit(self._command(kind, index, value, mode, analog_type, trip_close))
+        timing = (None if on_time < 0 else on_time, None if off_time < 0 else off_time, count)
+        self._submit(self._command(kind, index, value, mode, analog_type, trip_close, timing))
 
     def find_address(self, host: str, port: int, master: int, low: int, high: int) -> None:
         self._submit(self._find_address(host, port, master, low, high))
@@ -485,11 +496,24 @@ class Engine(QObject):
                 await self._exchange("Auto event poll", lambda r: r.class_poll())
 
     async def _command(
-        self, kind: str, index: int, value, mode: str, analog_type: str, trip_close: str = "NUL"
+        self,
+        kind: str,
+        index: int,
+        value,
+        mode: str,
+        analog_type: str,
+        trip_close: str = "NUL",
+        timing: tuple = (None, None, 1),
     ) -> None:
         master = self._master
+        on_time, off_time, count = timing
         if kind == "crob":
             detail = str(value) if trip_close == "NUL" else f"{value} {trip_close}"
+            if str(value).startswith("PULSE"):
+                defaults = pulse_defaults(value)
+                shown_on = defaults[0] if on_time is None else on_time
+                shown_off = defaults[1] if off_time is None else off_time
+                detail += f" (on {shown_on} ms, off {shown_off} ms, count {count})"
         else:
             detail = f"{float(value):.15g} as {ANALOG_TYPES[analog_type][2]}"
         result = CommandResult(kind=kind, index=index, detail=detail, mode=mode)
@@ -499,7 +523,7 @@ class Engine(QObject):
             return
         try:
             if kind == "crob":
-                block = crob_block(index, value, trip_close)
+                block = crob_block(index, value, trip_close, on_time, off_time, count)
             else:
                 block = analog_block(index, value, analog_type)
         except CommandError as exc:

@@ -84,3 +84,29 @@ def test_tasks_build_the_three_requests():
     direct = direct_operate_task(block).build_request(seq=3).to_bytes()
     assert (select[1], operate[1], direct[1]) == (3, 4, 5)
     assert select[2:] == operate[2:] == direct[2:] == wire(block)
+
+
+def test_pulse_times_and_count_default_to_one_second_once():
+    assert struct.unpack("<BBIIB", wire(crob_block(0, "PULSE_ON"))[5:]) == (1, 1, 1000, 0, 0)
+    assert struct.unpack("<BBIIB", wire(crob_block(0, "PULSE_OFF"))[5:]) == (2, 1, 0, 1000, 0)
+    assert struct.unpack("<BBIIB", wire(crob_block(0, "LATCH_ON"))[5:]) == (3, 1, 0, 0, 0)
+
+
+def test_pulse_times_and_count_can_be_set():
+    data = wire(crob_block(4, "PULSE_ON", "TRIP", on_time=250, off_time=750, count=3))
+    assert struct.unpack("<BBIIB", data[5:]) == (0x81, 3, 250, 750, 0)
+    frame = decode_request(crob_block(4, "PULSE_ON", "TRIP", on_time=250, off_time=750, count=3))
+    application = next(node for node in frame.tree if node.name == "Application Layer")
+    point = next(node for node in application.children if node.name == "Object g12v1").children[-1]
+    shown = {child.name: child.value for child in point.children}
+    assert (shown["Count"], shown["On time"], shown["Off time"]) == ("3", "250 ms", "750 ms")
+
+
+def test_pulse_times_and_count_are_range_checked():
+    with pytest.raises(CommandError, match="on time"):
+        crob_block(0, "PULSE_ON", on_time=-1)
+    with pytest.raises(CommandError, match="off time"):
+        crob_block(0, "PULSE_ON", off_time=2**32)
+    with pytest.raises(CommandError, match="count"):
+        crob_block(0, "PULSE_ON", count=256)
+    assert wire(crob_block(0, "PULSE_ON", on_time=2**32 - 1))[7:11] == b"\xff\xff\xff\xff"
