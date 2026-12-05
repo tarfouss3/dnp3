@@ -429,7 +429,6 @@ def main() -> int:
 
     app = QApplication([sys.argv[0], *qt_args])
     app.setApplicationName("dnp3-master")
-    app.setApplicationDisplayName("DNP3 Master")
     app.setApplicationVersion(__version__)
     app.setOrganizationName("dnp3-master")
     app.setStyle("Fusion")
