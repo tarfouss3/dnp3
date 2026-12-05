@@ -72,3 +72,27 @@ def test_find_address_on_a_closed_port_reads_plainly():
     assert result.address is None
     assert result.detail == f"Could not connect to 127.0.0.1:{port}: connection refused."
 
+
+def test_a_frame_that_is_not_a_link_status_is_not_credited_to_the_sweep():
+    from dnp3_master.decode import build_link_frame
+
+    unsolicited = build_link_frame(0x44, 1, 10, bytes([0xC0, 0xF0, 0x82, 0x00, 0x00]))
+
+    async def run():
+        async def chatty(reader, writer):
+            await asyncio.sleep(1.8)
+            writer.write(unsolicited)
+            await writer.drain()
+            await reader.read()
+
+        server = await asyncio.start_server(chatty, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        async with server:
+            return await probe_dnp3("127.0.0.1", port, 1, 0, 2000)
+
+    result = asyncio.run(run())
+    assert result.address == 10
+    assert result.method == "frame sent while sweeping"
+    assert "did not answer Request Link Status" in result.detail
+    assert "UNSOLICITED_RESPONSE" in result.detail or "UNSOLICITED RESPONSE" in result.detail
+

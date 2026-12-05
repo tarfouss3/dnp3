@@ -63,8 +63,8 @@ def crob_block(
     for name, value in (("on time", on_time), ("off time", off_time)):
         if not 0 <= value <= 0xFFFFFFFF:
             raise CommandError(f"The {name} must be between 0 and 4294967295 ms, not {value}.")
-    if not 0 <= count <= 255:
-        raise CommandError(f"The count must be between 0 and 255, not {count}.")
+    if not 1 <= count <= 255:
+        raise CommandError(f"The count must be between 1 and 255, not {count}.")
     code |= TRIP_CLOSE_CODES[trip_close] << 6
     qualifier, prefix = _prefix(index)
     data = prefix + struct.pack("<BBIIB", code, count, on_time, off_time, 0)

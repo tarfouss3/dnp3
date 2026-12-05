@@ -294,12 +294,22 @@ async def probe_dnp3(
                 return closed_result()
             await writer.drain()
             frames = await receive(0.3 if last < high else 1.5)
-            if frames:
-                frame = frames[0]
+            answers = [frame for frame in frames if frame.link_function == "LINK_STATUS"]
+            if answers:
+                frame = answers[0]
                 return Probe(
                     frame.source,
                     "link status sweep",
                     f"Address {frame.source} answered Request Link Status with {frame.link_function}.",
+                )
+            if frames:
+                frame = frames[0]
+                what = frame.summary.split("  |  ")[0]
+                return Probe(
+                    frame.source,
+                    "frame sent while sweeping",
+                    f"The outstation did not answer Request Link Status, but it sent {what} while the sweep "
+                    f"was running. Its source field is {frame.source}.",
                 )
             address = last + 1
         if closed:

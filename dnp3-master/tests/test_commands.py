@@ -109,4 +109,6 @@ def test_pulse_times_and_count_are_range_checked():
         crob_block(0, "PULSE_ON", off_time=2**32)
     with pytest.raises(CommandError, match="count"):
         crob_block(0, "PULSE_ON", count=256)
+    with pytest.raises(CommandError, match="count"):
+        crob_block(0, "PULSE_ON", count=0)
     assert wire(crob_block(0, "PULSE_ON", on_time=2**32 - 1))[7:11] == b"\xff\xff\xff\xff"
