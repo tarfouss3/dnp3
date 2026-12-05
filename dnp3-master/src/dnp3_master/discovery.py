@@ -44,6 +44,32 @@ class Hit:
         return self.address is not None
 
 
+def failure_reason(exc: BaseException) -> str:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ConnectionRefusedError):
+            return "connection refused"
+        if isinstance(current, socket.gaierror):
+            return "the host name could not be resolved"
+        if isinstance(current, TimeoutError):
+            return "no answer, the connection timed out"
+        current = current.__cause__ or current.__context__
+    text = str(exc)
+    for needle, reason in (
+        ("Errno 111", "connection refused"),
+        ("Errno 113", "no route to the host"),
+        ("Errno 101", "the network is unreachable"),
+        ("Errno -2", "the host name could not be resolved"),
+        ("Errno -3", "the host name could not be resolved"),
+        ("timed out", "no answer, the connection timed out"),
+    ):
+        if needle in text:
+            return reason
+    return text or type(exc).__name__
+
+
 def local_networks() -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     try:
@@ -199,7 +225,7 @@ async def probe_dnp3(
     try:
         reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=connect_timeout)
     except (OSError, TimeoutError) as exc:
-        return Probe(None, "", f"Could not connect to {host}:{port}: {exc or type(exc).__name__}")
+        return Probe(None, "", f"Could not connect to {host}:{port}: {failure_reason(exc)}.")
     splitter = FrameSplitter()
     rx = FrameDecoder()
     tx = FrameDecoder()

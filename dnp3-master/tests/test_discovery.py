@@ -1,6 +1,9 @@
+import asyncio
+import socket
+
 import pytest
 
-from dnp3_master.discovery import ALL_PORTS, local_networks, parse_ports, parse_targets
+from dnp3_master.discovery import ALL_PORTS, local_networks, parse_ports, parse_targets, probe_dnp3
 
 
 def test_subnet_leaves_out_network_and_broadcast():
@@ -59,3 +62,13 @@ def test_local_networks_start_with_this_machine_and_do_not_repeat():
     assert len(values) == len(set(values))
     for value in values:
         assert parse_targets(value, limit=10**9)
+
+
+def test_find_address_on_a_closed_port_reads_plainly():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    result = asyncio.run(probe_dnp3("127.0.0.1", port, 1, 0, 3))
+    assert result.address is None
+    assert result.detail == f"Could not connect to 127.0.0.1:{port}: connection refused."
+

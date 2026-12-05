@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import socket
 import threading
 import time
 from dataclasses import dataclass, field
@@ -27,7 +26,7 @@ from .commands import (
     select_task,
 )
 from .decode import DecodedFrame, FrameDecoder, FrameSplitter, iin_names
-from .discovery import probe_dnp3, scan
+from .discovery import failure_reason, probe_dnp3, scan
 
 DISCONNECTED = "disconnected"
 CONNECTING = "connecting"
@@ -39,32 +38,6 @@ IDLE_LISTEN = 0.15
 RESTART_BIT = 7
 
 logging.getLogger("dnp3").setLevel(logging.ERROR)
-
-
-def failure_reason(exc: BaseException) -> str:
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        if isinstance(current, ConnectionRefusedError):
-            return "connection refused"
-        if isinstance(current, socket.gaierror):
-            return "the host name could not be resolved"
-        if isinstance(current, TimeoutError):
-            return "no answer, the connection timed out"
-        current = current.__cause__ or current.__context__
-    text = str(exc)
-    for needle, reason in (
-        ("Errno 111", "connection refused"),
-        ("Errno 113", "no route to the host"),
-        ("Errno 101", "the network is unreachable"),
-        ("Errno -2", "the host name could not be resolved"),
-        ("Errno -3", "the host name could not be resolved"),
-        ("timed out", "no answer, the connection timed out"),
-    ):
-        if needle in text:
-            return reason
-    return text or type(exc).__name__
 
 
 @dataclass
