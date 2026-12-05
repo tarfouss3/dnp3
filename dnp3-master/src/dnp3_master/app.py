@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QPushButton,
     QSpinBox,
     QSplitter,
@@ -30,6 +31,7 @@ from .panels import (
     MAX_ADDRESS,
     CommandPanel,
     DetailPanel,
+    DiscoverDialog,
     EventsPanel,
     FindAddressDialog,
     FramesPanel,
@@ -52,6 +54,7 @@ class MainWindow(QMainWindow):
         self.theme = current_theme()
         self.engine = Engine(self)
         self.dialog: FindAddressDialog | None = None
+        self.discover_dialog: DiscoverDialog | None = None
         self.busy = False
         self.state = DISCONNECTED
         self.tx = 0
@@ -71,8 +74,10 @@ class MainWindow(QMainWindow):
         self.outstation = QSpinBox()
         self.outstation.setRange(0, MAX_ADDRESS)
         self.outstation.setValue(10)
+        self.discover = QPushButton("Discover")
+        self.discover.setToolTip("Scan a subnet for DNP3 outstations when you do not know the host or the port")
         self.find = QPushButton("Find Address")
-        self.find.setToolTip("Discover the outstation address when you do not know it")
+        self.find.setToolTip("Find the outstation address on this host and port when you do not know it")
         self.connect_button = QPushButton("Connect")
         self.connect_button.setDefault(True)
         self.connect_button.setMinimumWidth(110)
@@ -80,6 +85,8 @@ class MainWindow(QMainWindow):
         self.lamp.setFixedSize(12, 12)
 
         connection = QHBoxLayout()
+        connection.addWidget(self.discover)
+        connection.addWidget(_separator())
         connection.addWidget(QLabel("Host"))
         connection.addWidget(self.host, 1)
         connection.addWidget(QLabel("Port"))
@@ -97,6 +104,17 @@ class MainWindow(QMainWindow):
         self.integrity.setToolTip("READ Class 0, 1, 2 and 3: every point and every stored event (Ctrl+I)")
         self.event = QPushButton("Event Poll")
         self.event.setToolTip("READ Class 1, 2 and 3: only the stored events (Ctrl+E)")
+        self.class_poll = QPushButton("Class Poll")
+        self.class_poll.setToolTip("READ a single class. An event that arrives this way tells you its class.")
+        class_menu = QMenu(self.class_poll)
+        for number, text in (
+            (0, "Class 0  (static data only)"),
+            (1, "Class 1 events"),
+            (2, "Class 2 events"),
+            (3, "Class 3 events"),
+        ):
+            class_menu.addAction(text, lambda n=number: self.engine.class_poll(n))
+        self.class_poll.setMenu(class_menu)
         self.auto = QCheckBox("Auto poll")
         self.auto_kind = QComboBox()
         self.auto_kind.addItem("Event poll", "event")
@@ -116,6 +134,7 @@ class MainWindow(QMainWindow):
         polling = QHBoxLayout()
         polling.addWidget(self.integrity)
         polling.addWidget(self.event)
+        polling.addWidget(self.class_poll)
         polling.addWidget(_separator())
         polling.addWidget(self.auto)
         polling.addWidget(self.auto_kind)
@@ -163,7 +182,7 @@ class MainWindow(QMainWindow):
         self.main_split.addWidget(right)
         self.main_split.setStretchFactor(0, 2)
         self.main_split.setStretchFactor(1, 3)
-        self.main_split.setSizes([610, 890])
+        self.main_split.setSizes([680, 820])
         left.setSizes([540, 250])
         right.setSizes([250, 540])
 
@@ -186,6 +205,7 @@ class MainWindow(QMainWindow):
 
         self.connect_button.clicked.connect(self._toggle_connection)
         self.find.clicked.connect(self._open_find)
+        self.discover.clicked.connect(self._open_discover)
         self.integrity.clicked.connect(self.engine.integrity_poll)
         self.event.clicked.connect(self.engine.event_poll)
         self.auto.toggled.connect(self._auto_changed)
@@ -286,6 +306,7 @@ class MainWindow(QMainWindow):
         for widget in (self.host, self.port, self.master, self.outstation):
             widget.setEnabled(idle)
         self.find.setEnabled(idle)
+        self.discover.setEnabled(idle)
         self.connect_button.setEnabled(state != CONNECTING)
         self.connect_button.setText("Disconnect" if connected else "Connecting..." if state == CONNECTING else "Connect")
         color = self.theme.ok if connected else self.theme.warn if state == CONNECTING else self.theme.muted
@@ -299,7 +320,7 @@ class MainWindow(QMainWindow):
 
     def _apply_busy(self) -> None:
         ready = self.state == CONNECTED and not self.busy
-        for widget in (self.integrity, self.event, self.unsol_on, self.unsol_off, self.command.button):
+        for widget in (self.integrity, self.event, self.class_poll, self.unsol_on, self.unsol_off, self.command.button):
             widget.setEnabled(ready)
 
     def _frame(self, frame) -> None:
@@ -317,7 +338,7 @@ class MainWindow(QMainWindow):
         self.detail.clear()
 
     def _measurements(self, measurements: list, source: str) -> None:
-        self.points.update_points(measurements)
+        self.points.update_points(measurements, source)
         self.events.add(measurements, source)
         count = self.events.count
         self.tabs.setTabText(1, f"Events ({count})" if count else "Events")
@@ -343,6 +364,37 @@ class MainWindow(QMainWindow):
         dialog.use_address.connect(self.outstation.setValue)
         dialog.finished.connect(self._find_closed)
         dialog.open()
+
+    def _open_discover(self) -> None:
+        self.banner_box.hide()
+        dialog = DiscoverDialog(self.theme, self)
+        self.discover_dialog = dialog
+        dialog.start.connect(self._start_scan)
+        dialog.stop.connect(self.engine.stop_scan)
+        dialog.use_target.connect(self._use_target)
+        dialog.finished.connect(self._discover_closed)
+        self.engine.scan_progress.connect(dialog.on_progress)
+        self.engine.scan_hit.connect(dialog.on_hit)
+        self.engine.scan_done.connect(dialog.on_done)
+        dialog.open()
+
+    def _start_scan(self, hosts: list, ports: list, low: int, high: int) -> None:
+        self.engine.start_scan(hosts, ports, self.master.value(), low, high)
+
+    def _use_target(self, host: str, port: int, address) -> None:
+        self.host.setText(host)
+        self.port.setValue(port)
+        if address is not None:
+            self.outstation.setValue(address)
+        self.statusBar().showMessage(f"Target set to {host}:{port}. Press Connect.")
+
+    def _discover_closed(self) -> None:
+        self.engine.stop_scan()
+        dialog, self.discover_dialog = self.discover_dialog, None
+        if dialog is not None:
+            self.engine.scan_progress.disconnect(dialog.on_progress)
+            self.engine.scan_hit.disconnect(dialog.on_hit)
+            self.engine.scan_done.disconnect(dialog.on_done)
 
     def _start_find(self, low: int, high: int) -> None:
         host, port = self._target()

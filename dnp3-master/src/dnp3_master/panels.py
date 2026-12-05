@@ -16,6 +16,8 @@ from PyQt6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QProgressBar,
     QPushButton,
     QSpinBox,
     QSplitter,
@@ -27,6 +29,7 @@ from PyQt6.QtWidgets import (
 )
 
 from .decode import KIND_LABELS, DecodedFrame, Measurement, Node, format_time
+from .discovery import ALL_PORTS, DEFAULT_PORT, MAX_HOSTS, MAX_HOSTS_ALL_PORTS, local_networks, parse_ports, parse_targets
 from .theme import Theme, mono_font
 
 MAX_ROWS = 5000
@@ -69,17 +72,26 @@ class PointsPanel(QWidget):
     def __init__(self, theme: Theme) -> None:
         super().__init__()
         self.theme = theme
-        self.tree = _tree(["Point", "Value", "Flags", "Updated", "Device time"], flat=False)
-        self.tree.setColumnWidth(0, 80)
-        self.tree.setColumnWidth(1, 100)
-        self.tree.setColumnWidth(2, 130)
-        self.tree.setColumnWidth(3, 100)
+        self.tree = _tree(["Point", "Value", "Flags", "Object", "From", "Class", "Updated"], flat=False)
+        for column, width in enumerate((70, 84, 96, 104, 112, 46)):
+            self.tree.setColumnWidth(column, width)
+        header = self.tree.headerItem()
+        header.setToolTip(3, "The object the value arrived in. Static is the current value, event is a recorded change.")
+        header.setToolTip(4, "The poll or unsolicited response that delivered the value")
+        header.setToolTip(5, "The event class of the point, known once an event for it arrives in a Class 1, 2 or 3 poll")
         self.groups: dict[str, QTreeWidgetItem] = {}
         self.items: dict[tuple[str, int], QTreeWidgetItem] = {}
+        self.classes: dict[tuple[str, int], int] = {}
         self.flashing: dict[tuple[str, int], float] = {}
         for kind in POINT_GROUPS:
             self._group(kind)
         self.hint = QLabel("No points yet. Connect and run an Integrity Poll to read every point.")
+        self.legend = QLabel(
+            "Object shows what carried the value: static is the current value (Class 0), "
+            "event is a recorded change (Class 1, 2 or 3)."
+        )
+        self.legend.setWordWrap(True)
+        self.legend.setStyleSheet(f"color: {theme.muted.name()}; padding: 2px 4px;")
         self.hint.setWordWrap(True)
         self.hint.setStyleSheet(f"color: {theme.muted.name()}; padding: 2px 4px;")
         layout = QVBoxLayout(self)
@@ -87,6 +99,7 @@ class PointsPanel(QWidget):
         layout.setSpacing(2)
         layout.addWidget(self.tree)
         layout.addWidget(self.hint)
+        layout.addWidget(self.legend)
         self.timer = QTimer(self)
         self.timer.setInterval(250)
         self.timer.timeout.connect(self._fade)
@@ -114,11 +127,13 @@ class PointsPanel(QWidget):
             group.takeChildren()
             group.setText(0, GROUP_TITLES.get(kind, kind))
         self.items.clear()
+        self.classes.clear()
         self.flashing.clear()
         self.hint.show()
 
-    def update_points(self, measurements: list[Measurement]) -> None:
+    def update_points(self, measurements: list[Measurement], source: str = "") -> None:
         now = time.time()
+        learned = int(source[6]) if source.startswith("Class ") and source[6:7] in "123" else None
         stamp = clock(now)
         touched = set()
         for m in measurements:
@@ -139,12 +154,19 @@ class PointsPanel(QWidget):
                 item.setText(2, m.flag_text or "none set")
                 bad = not m.flags & 0x01
                 item.setForeground(2, QBrush(self.theme.warn if bad else self.theme.text))
+            item.setText(3, f"g{m.group}v{m.variation} {'event' if m.event else 'static'}")
+            item.setForeground(3, QBrush(self.theme.warn if m.event else self.theme.text))
+            item.setText(4, source)
+            if learned is not None and m.event:
+                self.classes[key] = learned
+            if key in self.classes:
+                item.setText(5, str(self.classes[key]))
+            item.setText(6, stamp)
             if m.time is not None:
-                item.setText(4, format_time(m.time))
-            item.setText(3, stamp)
+                item.setToolTip(6, f"Device time {format_time(m.time)}")
             if changed:
                 self.flashing[key] = now + 1.0
-                for column in range(5):
+                for column in range(7):
                     item.setBackground(column, QBrush(self.theme.flash))
         for kind in touched:
             group = self.groups[kind]
@@ -161,7 +183,7 @@ class PointsPanel(QWidget):
             del self.flashing[key]
             item = self.items.get(key)
             if item is not None:
-                for column in range(5):
+                for column in range(7):
                     item.setBackground(column, QBrush())
         if not self.flashing:
             self.timer.stop()
@@ -633,4 +655,180 @@ class FindAddressDialog(QDialog):
         self.status.setText(f"<b>Outstation address: {result.address}</b> (found by {result.method})<br>{html.escape(result.detail)}")
         self.use.setEnabled(True)
         self.use.setDefault(True)
+
+
+class DiscoverDialog(QDialog):
+    start = pyqtSignal(object, object, int, int)
+    stop = pyqtSignal()
+    use_target = pyqtSignal(str, int, object)
+
+    def __init__(self, theme: Theme, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.theme = theme
+        self.running = False
+        self.setWindowTitle("Discover Outstations")
+        self.resize(760, 560)
+
+        self.target = QComboBox()
+        self.target.setEditable(True)
+        for label, value in local_networks():
+            self.target.addItem(label, value)
+        self.target.setToolTip("A subnet (192.0.2.0/24), a range (192.0.2.10-50), a host, or several separated by commas")
+        self.ports = QComboBox()
+        self.ports.addItem(f"Default port ({DEFAULT_PORT})", str(DEFAULT_PORT))
+        self.ports.addItem("Ports of my choice", "")
+        self.ports.addItem("All ports (1 to 65535)", ALL_PORTS)
+        self.custom_ports = QLineEdit()
+        self.custom_ports.setPlaceholderText("20000, 20010-20020")
+        self.low = QSpinBox()
+        self.low.setRange(0, MAX_ADDRESS)
+        self.high = QSpinBox()
+        self.high.setRange(0, MAX_ADDRESS)
+        self.high.setValue(255)
+        sweep = QHBoxLayout()
+        sweep.addWidget(self.low)
+        sweep.addWidget(QLabel("to"))
+        sweep.addWidget(self.high)
+        sweep.addStretch(1)
+        ports = QHBoxLayout()
+        ports.addWidget(self.ports)
+        ports.addWidget(self.custom_ports, 1)
+        form = QFormLayout()
+        form.addRow("Scan", self.target)
+        form.addRow("Ports", ports)
+        form.addRow("Addresses to try on a silent port", sweep)
+
+        self.warning = QLabel(
+            "A scan connects to every open port it finds. Many outstations accept one master at a time, "
+            "so the scan can disconnect a master that is already talking to them. "
+            "Scan only networks you own or are allowed to test."
+        )
+        self.warning.setWordWrap(True)
+        self.warning.setStyleSheet(f"color: {theme.warn.name()};")
+        self.warning.setMinimumHeight(self.warning.fontMetrics().lineSpacing() * 3)
+
+        self.button = QPushButton("Start Scan")
+        self.button.setDefault(True)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        self.progress.setTextVisible(False)
+        run = QHBoxLayout()
+        run.addWidget(self.button)
+        run.addWidget(self.progress, 1)
+        self.status = QLabel("Ready.")
+        self.status.setWordWrap(True)
+        self.status.setMinimumHeight(self.status.fontMetrics().lineSpacing() * 2)
+        self.status.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+
+        self.results = _tree(["Host", "Port", "Outstation address", "Found by"])
+        self.results.setColumnWidth(0, 170)
+        self.results.setColumnWidth(1, 80)
+        self.results.setColumnWidth(2, 150)
+        self.use = QPushButton("Use Selected")
+        self.use.setEnabled(False)
+        self.close_button = QPushButton("Close")
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        buttons.addWidget(self.use)
+        buttons.addWidget(self.close_button)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+        layout.addLayout(form)
+        layout.addWidget(self.warning)
+        layout.addLayout(run)
+        layout.addWidget(self.status)
+        layout.addWidget(self.results, 1)
+        layout.addLayout(buttons)
+
+        self.ports.currentIndexChanged.connect(self._ports_changed)
+        self.button.clicked.connect(self._toggle)
+        self.use.clicked.connect(self._use)
+        self.close_button.clicked.connect(self.reject)
+        self.results.itemSelectionChanged.connect(lambda: self.use.setEnabled(bool(self.results.selectedItems())))
+        self.results.itemDoubleClicked.connect(lambda *_: self._use())
+        self._ports_changed()
+
+    def _ports_changed(self) -> None:
+        self.custom_ports.setVisible(self.ports.currentData() == "")
+
+    def _target_text(self) -> str:
+        text = self.target.currentText().strip()
+        index = self.target.findText(text)
+        return self.target.itemData(index) if index >= 0 else text
+
+    def _fail(self, text: str) -> None:
+        self.status.setStyleSheet(f"color: {self.theme.error.name()};")
+        self.status.setText(text)
+
+    def _toggle(self) -> None:
+        if self.running:
+            self.button.setEnabled(False)
+            self.status.setText("Stopping...")
+            self.stop.emit()
+            return
+        port_text = self.ports.currentData() or self.custom_ports.text()
+        try:
+            ports = parse_ports(port_text)
+            limit = MAX_HOSTS_ALL_PORTS if len(ports) > 1024 else MAX_HOSTS
+            hosts = parse_targets(self._target_text(), limit)
+        except ValueError as exc:
+            self._fail(str(exc))
+            return
+        low, high = sorted((self.low.value(), self.high.value()))
+        self.results.clear()
+        self.use.setEnabled(False)
+        self.running = True
+        self.button.setText("Stop")
+        self.status.setStyleSheet("")
+        self.status.setText(
+            f"Scanning {len(hosts)} host{'s' if len(hosts) != 1 else ''} on {len(ports)} port{'s' if len(ports) != 1 else ''}..."
+        )
+        self.progress.setRange(0, 0)
+        for widget in (self.target, self.ports, self.custom_ports, self.low, self.high):
+            widget.setEnabled(False)
+        self.start.emit(hosts, ports, low, high)
+
+    def on_progress(self, done: int, total: int, text: str) -> None:
+        if not self.running:
+            return
+        self.progress.setRange(0, max(total, 1))
+        self.progress.setValue(done)
+        self.status.setText(text)
+
+    def on_hit(self, hit) -> None:
+        item = QTreeWidgetItem(
+            [hit.host, str(hit.port), "" if hit.address is None else str(hit.address), hit.method]
+        )
+        item.setData(0, ROLE, hit)
+        item.setToolTip(3, hit.detail)
+        color = self.theme.ok if hit.confirmed else self.theme.muted
+        for column in range(4):
+            item.setForeground(column, QBrush(color))
+        self.results.addTopLevelItem(item)
+
+    def on_done(self, summary: str) -> None:
+        self.running = False
+        self.button.setText("Start Scan")
+        self.button.setEnabled(True)
+        self.progress.setRange(0, 1)
+        self.progress.setValue(1)
+        for widget in (self.target, self.ports, self.custom_ports, self.low, self.high):
+            widget.setEnabled(True)
+        found = any(self.results.topLevelItem(i).data(0, ROLE).confirmed for i in range(self.results.topLevelItemCount()))
+        failed = summary.startswith(("The scan failed", "A scan of", "Disconnect"))
+        color = self.theme.error if failed else self.theme.ok if found else self.theme.text
+        self.status.setStyleSheet(f"color: {color.name()};")
+        self.status.setText(summary)
+        if self.results.topLevelItemCount() == 1:
+            self.results.setCurrentItem(self.results.topLevelItem(0))
+
+    def _use(self) -> None:
+        items = self.results.selectedItems()
+        if not items:
+            return
+        hit = items[0].data(0, ROLE)
+        self.use_target.emit(hit.host, hit.port, hit.address)
+        self.accept()
 

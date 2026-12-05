@@ -167,6 +167,52 @@ PREFIX_CODES = {
 
 CLASS_NAMES = {1: "Class 0", 2: "Class 1", 3: "Class 2", 4: "Class 3"}
 
+AUTH_GROUP = 120
+AUTH_OBJECTS = {
+    1: "Authentication Challenge",
+    2: "Authentication Reply",
+    3: "Authentication Aggressive Mode Request",
+    4: "Session Key Status Request",
+    5: "Session Key Status",
+    6: "Session Key Change",
+    7: "Authentication Error",
+    8: "User Certificate",
+    9: "Message Authentication Code",
+    10: "User Status Change",
+    11: "Update Key Change Request",
+    12: "Update Key Change Reply",
+    13: "Update Key Change",
+    14: "Update Key Change Signature",
+    15: "Update Key Change Confirmation",
+}
+AUTH_FIXED = {3: 6, 4: 2}
+
+MAC_ALGORITHMS = {
+    1: "HMAC-SHA-1 truncated to 4 octets",
+    2: "HMAC-SHA-1 truncated to 10 octets",
+    3: "HMAC-SHA-256 truncated to 8 octets",
+    4: "HMAC-SHA-256 truncated to 16 octets",
+    5: "HMAC-SHA-1 truncated to 8 octets",
+    6: "AES-GMAC",
+}
+CHALLENGE_REASONS = {1: "CRITICAL"}
+KEY_WRAP_ALGORITHMS = {1: "AES-128 key wrap", 2: "AES-256 key wrap"}
+KEY_STATUS = {1: "OK", 2: "NOT_INIT", 3: "COMM_FAIL", 4: "AUTH_FAIL"}
+AUTH_ERRORS = {
+    1: "Authentication failed",
+    2: "Unexpected response",
+    3: "No response",
+    4: "Aggressive mode not supported",
+    5: "MAC algorithm not supported",
+    6: "Key wrap algorithm not supported",
+    7: "Authorization failed",
+    8: "Update key change method not permitted",
+    9: "Invalid signature",
+    10: "Invalid certification data",
+    11: "Unknown user",
+    12: "Max session key status requests exceeded",
+}
+
 
 @dataclass(frozen=True)
 class Spec:
@@ -404,6 +450,14 @@ class CommandEcho:
         return COMMAND_STATUS.get(self.status, f"UNKNOWN ({self.status})")
 
 
+@dataclass(frozen=True)
+class AuthObject:
+    variation: int
+    name: str
+    user: int | None
+    text: str
+
+
 @dataclass
 class AppInfo:
     function: int
@@ -452,6 +506,7 @@ class DecodedFrame:
     app: AppInfo | None = None
     measurements: list[Measurement] = field(default_factory=list)
     commands: list[CommandEcho] = field(default_factory=list)
+    auth: list[AuthObject] = field(default_factory=list)
     headers: list[str] = field(default_factory=list)
 
 
@@ -718,6 +773,17 @@ class FrameDecoder:
             header.add("Count", str(count), count_raw)
         elif range_code == 6:
             header.add("Range", "all objects of this group and variation")
+        elif qualifier == 0x5B:
+            (count,), count_raw = cursor.take(1)
+            header.add("Count", str(count), count_raw)
+            frame.headers.append(self._header_summary(group, variation, 7, 0, count))
+            for _ in range(count):
+                size_bytes, size_raw = cursor.take(2)
+                size = int.from_bytes(size_bytes, "little")
+                data, raw = cursor.take(size)
+                self._free_format(frame, header, group, variation, data, size_raw, raw)
+            header.raw = tuple(p for p in cursor.positions[start : cursor.offset] if p >= 0)
+            return cto
         else:
             raise _Unknown(f"range specifier {range_code} is not supported")
 
@@ -870,6 +936,11 @@ class FrameDecoder:
             header.add("Delay", f"{int.from_bytes(data, 'little')} {unit}", raw)
             return cto
 
+        if group == AUTH_GROUP and variation in AUTH_FIXED:
+            data, raw = cursor.take(AUTH_FIXED[variation])
+            self._auth(frame, header.add(AUTH_OBJECTS[variation], "", index_raw + raw), variation, data, raw)
+            return cto
+
         if group in (110, 111):
             data, raw = cursor.take(variation)
             measurement = Measurement("octet", index, data, None, None, group == 111, group, variation)
@@ -880,6 +951,103 @@ class FrameDecoder:
             return cto
 
         raise _Unknown(f"object g{group}v{variation} is not decoded")
+
+    def _free_format(
+        self,
+        frame: DecodedFrame,
+        header: Node,
+        group: int,
+        variation: int,
+        data: bytes,
+        size_raw: tuple[int, ...],
+        raw: tuple[int, ...],
+    ) -> None:
+        name = AUTH_OBJECTS.get(variation, "object") if group == AUTH_GROUP else "object"
+        node = header.add(name, f"{len(data)} bytes", size_raw + raw)
+        node.add("Size", str(len(data)), size_raw)
+        if group == AUTH_GROUP and variation in AUTH_OBJECTS:
+            self._auth(frame, node, variation, data, raw)
+        else:
+            node.add("Data", data.hex(" "), raw)
+
+    def _auth(self, frame: DecodedFrame, node: Node, variation: int, data: bytes, raw: tuple[int, ...]) -> None:
+        name = AUTH_OBJECTS[variation]
+        cursor = Cursor(data, list(raw) + [-1] * (len(data) - len(raw)))
+        user: int | None = None
+        parts: list[str] = []
+
+        def number(label: str, size: int, names: dict[int, str] | None = None) -> int:
+            chunk, where = cursor.take(size)
+            value = int.from_bytes(chunk, "little")
+            shown = f"{value} ({names.get(value, 'unknown')})" if names is not None else str(value)
+            node.add(label, shown, where)
+            return value
+
+        def rest(label: str) -> bytes:
+            chunk, where = cursor.rest()
+            node.add(label, f"{len(chunk)} bytes: {chunk.hex(' ')}" if chunk else "empty", where)
+            return chunk
+
+        try:
+            if variation == 1:
+                sequence = number("Challenge sequence number", 4)
+                user = number("User number", 2)
+                algorithm = number("MAC algorithm", 1, MAC_ALGORITHMS)
+                reason = number("Reason for challenge", 1, CHALLENGE_REASONS)
+                rest("Challenge data")
+                parts = [
+                    f"sequence {sequence}",
+                    f"user {user}",
+                    MAC_ALGORITHMS.get(algorithm, f"MAC algorithm {algorithm}"),
+                    f"reason {CHALLENGE_REASONS.get(reason, reason)}",
+                ]
+            elif variation == 2:
+                sequence = number("Challenge sequence number", 4)
+                user = number("User number", 2)
+                rest("MAC value")
+                parts = [f"sequence {sequence}", f"user {user}"]
+            elif variation == 3:
+                sequence = number("Challenge sequence number", 4)
+                user = number("User number", 2)
+                parts = [f"sequence {sequence}", f"user {user}"]
+            elif variation == 4:
+                user = number("User number", 2)
+                parts = [f"user {user}"]
+            elif variation == 5:
+                sequence = number("Key change sequence number", 4)
+                user = number("User number", 2)
+                number("Key wrap algorithm", 1, KEY_WRAP_ALGORITHMS)
+                status = number("Key status", 1, KEY_STATUS)
+                number("MAC algorithm", 1, MAC_ALGORITHMS)
+                length = number("Challenge data length", 2)
+                chunk, where = cursor.take(length)
+                node.add("Challenge data", f"{len(chunk)} bytes: {chunk.hex(' ')}" if chunk else "empty", where)
+                rest("MAC value")
+                parts = [f"sequence {sequence}", f"user {user}", f"key status {KEY_STATUS.get(status, status)}"]
+            elif variation == 6:
+                sequence = number("Key change sequence number", 4)
+                user = number("User number", 2)
+                rest("Wrapped key data")
+                parts = [f"sequence {sequence}", f"user {user}"]
+            elif variation == 7:
+                sequence = number("Sequence number", 4)
+                user = number("User number", 2)
+                number("Association ID", 2)
+                code = number("Error code", 1, AUTH_ERRORS)
+                chunk, where = cursor.take(6)
+                node.add("Time of error", format_time(_dnp_time(chunk)) or "out of range", where)
+                text, where = cursor.rest()
+                node.add("Error text", text.decode("utf-8", "replace") if text else "empty", where)
+                parts = [f"sequence {sequence}", f"user {user}", AUTH_ERRORS.get(code, f"error code {code}")]
+            elif variation == 9:
+                rest("MAC value")
+            else:
+                rest("Data")
+        except Truncated:
+            node.add("Truncated", "the object is shorter than its layout")
+            frame.valid = False
+        node.value = ", ".join(parts) if parts else node.value
+        frame.auth.append(AuthObject(variation, name, user, ", ".join(parts)))
 
     @staticmethod
     def _object_title(group: int, variation: int) -> str:
@@ -902,6 +1070,8 @@ class FrameDecoder:
             return f"Octet String, {variation} bytes"
         if group == 111:
             return f"Octet String Event, {variation} bytes"
+        if group == AUTH_GROUP and variation in AUTH_OBJECTS:
+            return f"Secure Authentication: {AUTH_OBJECTS[variation]}"
         return "unknown object"
 
     @staticmethod
@@ -918,7 +1088,9 @@ class FrameDecoder:
     @staticmethod
     def _summary(frame: DecodedFrame, info: AppInfo) -> str:
         parts = [info.function_name.replace("_", " ")]
-        if frame.commands:
+        if frame.auth:
+            parts.append("Secure Authentication: " + ", ".join(a.name for a in frame.auth))
+        elif frame.commands:
             parts.append(", ".join(f"{c.detail} on index {c.index}" for c in frame.commands))
             if info.is_response:
                 parts.append("status " + ", ".join(c.status_text for c in frame.commands))

@@ -5,6 +5,8 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from dnp3.application.builder import build_all_objects_request
+from dnp3.core.enums import FunctionCode
 from dnp3.master import DefaultSOEHandler, Master, MasterConfig, MasterTcpRunner
 from dnp3.master.tcp_runner import LinkError, MasterRunnerError, ResponseTimeoutError
 from dnp3.transport_io.channel import ChannelError, TcpConfig
@@ -20,7 +22,8 @@ from .commands import (
     operate_task,
     select_task,
 )
-from .decode import DecodedFrame, FrameDecoder, FrameSplitter, build_link_frame, iin_names
+from .decode import DecodedFrame, FrameDecoder, FrameSplitter, iin_names
+from .discovery import probe_dnp3, scan
 
 DISCONNECTED = "disconnected"
 CONNECTING = "connecting"
@@ -29,9 +32,6 @@ CONNECTED = "connected"
 CONNECT_TIMEOUT = 5.0
 RESPONSE_TIMEOUT = 5.0
 IDLE_LISTEN = 0.15
-REQUEST_LINK_STATUS = 0xC9
-LINK_STATUS = 11
-SWEEP_BATCH = 32
 
 
 @dataclass
@@ -119,6 +119,9 @@ class Engine(QObject):
     iin_changed = pyqtSignal(object)
     discovery_progress = pyqtSignal(str)
     discovery_done = pyqtSignal(object)
+    scan_progress = pyqtSignal(int, int, str)
+    scan_hit = pyqtSignal(object)
+    scan_done = pyqtSignal(str)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -141,6 +144,9 @@ class Engine(QObject):
         self._splitters = {"tx": FrameSplitter(), "rx": FrameSplitter()}
         self._echoes: list = []
         self._last_iin: int | None = None
+        self._scan_stop: asyncio.Event | None = None
+        self._auth_seen: str = ""
+        self._auth_notified = False
 
     def _run(self) -> None:
         asyncio.set_event_loop(self._loop)
@@ -165,6 +171,21 @@ class Engine(QObject):
     def event_poll(self) -> None:
         self._submit(self._exchange("Event poll", lambda r: r.class_poll()))
 
+    def class_poll(self, number: int) -> None:
+        if number == 0:
+            self._submit(self._exchange("Class 0 poll", self._read_class_0))
+        else:
+            self._submit(
+                self._exchange(
+                    f"Class {number} poll",
+                    lambda r: r.class_poll(class_1=number == 1, class_2=number == 2, class_3=number == 3),
+                )
+            )
+
+    def _read_class_0(self, runner: MasterTcpRunner):
+        request = build_all_objects_request(FunctionCode.READ, 60, 1, seq=runner.master.next_request_sequence())
+        return runner.request(request)
+
     def set_unsolicited(self, enabled: bool) -> None:
         if enabled:
             self._submit(self._exchange("Enable unsolicited", lambda r: r.enable_unsolicited()))
@@ -180,7 +201,14 @@ class Engine(QObject):
     def find_address(self, host: str, port: int, master: int, low: int, high: int) -> None:
         self._submit(self._find_address(host, port, master, low, high))
 
+    def start_scan(self, hosts: list[str], ports: list[int], master: int, low: int, high: int) -> None:
+        self._submit(self._scan(hosts, ports, master, low, high))
+
+    def stop_scan(self) -> None:
+        self._submit(self._stop_scan())
+
     def shutdown(self) -> None:
+        asyncio.run_coroutine_threadsafe(self._stop_scan(), self._loop)
         future = asyncio.run_coroutine_threadsafe(self._disconnect(""), self._loop)
         try:
             future.result(timeout=3)
@@ -222,6 +250,7 @@ class Engine(QObject):
         app = frame.app
         if app is None or not app.is_response:
             return
+        self._on_auth(frame)
         if app.iin is not None and app.iin != self._last_iin:
             self._last_iin = app.iin
             self.iin_changed.emit(iin_names(app.iin))
@@ -231,6 +260,23 @@ class Engine(QObject):
             source = "Unsolicited" if app.uns else (self._label or "Response")
             self.measurements.emit(list(frame.measurements), source)
 
+    def _on_auth(self, frame: DecodedFrame) -> None:
+        for item in frame.auth:
+            if item.variation == 1:
+                self._auth_seen = f"an authentication challenge ({item.text})"
+            elif item.variation == 7:
+                self._auth_seen = f"an authentication error ({item.text})"
+            else:
+                continue
+            if not self._auth_notified:
+                self._auth_notified = True
+                self.notice.emit(
+                    "warning",
+                    f"This outstation uses DNP3 Secure Authentication. It answered with {self._auth_seen}. "
+                    "dnp3-master cannot answer challenges, so the outstation will not carry out requests it "
+                    "protects. Requests it does not protect, often reads, still work.",
+                )
+
     async def _connect(self, host: str, port: int, master: int, outstation: int, poll: bool) -> None:
         if self._state != DISCONNECTED:
             return
@@ -238,6 +284,8 @@ class Engine(QObject):
         self._reset_stream()
         self._outstation = outstation
         self._last_iin = None
+        self._auth_seen = ""
+        self._auth_notified = False
         self._lock = asyncio.Lock()
         channel = TapChannel(
             TcpClientChannel(config=TcpConfig(host=host, port=port, connect_timeout=CONNECT_TIMEOUT)),
@@ -329,6 +377,7 @@ class Engine(QObject):
             if self._runner is not runner:
                 return False
             self._label = label
+            self._auth_seen = ""
             self.busy_changed.emit(True)
             try:
                 await call(runner)
@@ -347,6 +396,11 @@ class Engine(QObject):
                 self.busy_changed.emit(False)
 
     def _timeout_text(self, label: str) -> str:
+        if self._auth_seen:
+            return (
+                f"{label}: the outstation answered with {self._auth_seen} instead of doing it. "
+                "It uses DNP3 Secure Authentication, which dnp3-master cannot answer."
+            )
         if self._warned:
             seen = ", ".join(str(address) for address in sorted(self._warned))
             return (
@@ -399,6 +453,9 @@ class Engine(QObject):
         async def stage(name: str, build) -> bool:
             self._echoes = []
             ok = await self._exchange(f"{name.title()} command", lambda r: r.request(build()))
+            if self._auth_seen and not self._echoes:
+                result.stages.append((name, "AUTHENTICATION REQUIRED"))
+                return False
             if not ok:
                 result.error = f"{name}: no usable response"
                 return False
@@ -422,77 +479,35 @@ class Engine(QObject):
             self.discovery_done.emit(DiscoveryResult(None, "", "Disconnect before searching for the address."))
             return
         self._reset_stream()
-        self.discovery_progress.emit(f"Connecting to {host}:{port}")
-        try:
-            reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=CONNECT_TIMEOUT)
-        except (OSError, TimeoutError) as exc:
-            self.discovery_done.emit(
-                DiscoveryResult(None, "", f"Could not connect to {host}:{port}: {exc or type(exc).__name__}")
-            )
+        result = await probe_dnp3(
+            host,
+            port,
+            master,
+            low,
+            high,
+            on_frame=self.frame_decoded.emit,
+            on_progress=self.discovery_progress.emit,
+            connect_timeout=CONNECT_TIMEOUT,
+        )
+        self.discovery_done.emit(DiscoveryResult(result.address, result.method, result.detail))
+
+    async def _scan(self, hosts: list[str], ports: list[int], master: int, low: int, high: int) -> None:
+        if self._state != DISCONNECTED:
+            self.scan_done.emit("Disconnect before scanning.")
             return
-        splitter = FrameSplitter()
-        decoder = FrameDecoder()
-
-        async def receive(timeout: float) -> list[DecodedFrame]:
-            frames: list[DecodedFrame] = []
-            deadline = self._loop.time() + timeout
-            while True:
-                remaining = deadline - self._loop.time()
-                if remaining <= 0:
-                    break
-                try:
-                    data = await asyncio.wait_for(reader.read(4096), timeout=remaining)
-                except TimeoutError:
-                    break
-                if not data:
-                    break
-                now = time.time()
-                for raw in splitter.feed(data):
-                    frame = decoder.decode("rx", raw, now)
-                    self.frame_decoded.emit(frame)
-                    frames.append(frame)
-                if frames:
-                    deadline = min(deadline, self._loop.time() + 0.2)
-            return frames
-
-        result = DiscoveryResult(None, "", f"No DNP3 outstation answered on {host}:{port} for addresses {low} to {high}.")
+        if self._scan_stop is not None:
+            return
+        self._scan_stop = asyncio.Event()
         try:
-            self.discovery_progress.emit("Waiting for a frame the outstation sends on connect")
-            frames = [f for f in await receive(2.0) if f.valid and f.crc_ok and f.source is not None]
-            if frames:
-                first = frames[0]
-                result = DiscoveryResult(
-                    first.source,
-                    "frame sent on connect",
-                    f"The outstation sent {first.summary.split('  |  ')[0]} as soon as the connection opened. "
-                    f"Its source field is {first.source}.",
-                )
-            else:
-                tx = FrameDecoder()
-                address = low
-                while address <= high and result.address is None:
-                    last = min(address + SWEEP_BATCH - 1, high)
-                    self.discovery_progress.emit(f"Sending Request Link Status to addresses {address} to {last}")
-                    for destination in range(address, last + 1):
-                        raw = build_link_frame(REQUEST_LINK_STATUS, destination, master)
-                        writer.write(raw)
-                        self.frame_decoded.emit(tx.decode("tx", raw, time.time()))
-                    await writer.drain()
-                    for frame in await receive(0.3 if last < high else 1.5):
-                        if frame.valid and frame.crc_ok and frame.source is not None:
-                            result = DiscoveryResult(
-                                frame.source,
-                                "link status sweep",
-                                f"Address {frame.source} answered Request Link Status with {frame.link_function}.",
-                            )
-                            break
-                    address = last + 1
-        except (OSError, ConnectionError) as exc:
-            result = DiscoveryResult(None, "", f"The connection failed during the search: {exc}")
+            summary = await scan(
+                hosts, ports, master, low, high, self._scan_stop, self.scan_progress.emit, self.scan_hit.emit
+            )
+        except Exception as exc:
+            summary = f"The scan failed: {exc}"
         finally:
-            writer.close()
-            try:
-                await asyncio.wait_for(writer.wait_closed(), timeout=1)
-            except Exception:
-                pass
-        self.discovery_done.emit(result)
+            self._scan_stop = None
+        self.scan_done.emit(summary)
+
+    async def _stop_scan(self) -> None:
+        if self._scan_stop is not None:
+            self._scan_stop.set()

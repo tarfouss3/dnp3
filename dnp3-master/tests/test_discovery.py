@@ -1,0 +1,59 @@
+import pytest
+
+from dnp3_master.discovery import ALL_PORTS, local_networks, parse_ports, parse_targets
+
+
+def test_subnet_leaves_out_network_and_broadcast():
+    assert parse_targets("192.0.2.0/30") == ["192.0.2.1", "192.0.2.2"]
+    assert parse_targets("192.0.2.4/31") == ["192.0.2.4", "192.0.2.5"]
+    assert parse_targets("192.0.2.9/32") == ["192.0.2.9"]
+    assert len(parse_targets("192.0.2.77/24")) == 254
+
+
+def test_ranges_and_lists():
+    assert parse_targets("192.0.2.250-252") == ["192.0.2.250", "192.0.2.251", "192.0.2.252"]
+    assert parse_targets("192.0.2.1-192.0.2.3") == ["192.0.2.1", "192.0.2.2", "192.0.2.3"]
+    assert parse_targets("192.0.2.5, 192.0.2.5 ; 192.0.2.6") == ["192.0.2.5", "192.0.2.6"]
+    assert parse_targets("127.0.0.1") == ["127.0.0.1"]
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("", "Enter a subnet"),
+        ("10.0.0.0/8", "more than"),
+        ("192.0.2.9-192.0.2.1", "ends before it starts"),
+        ("192.0.2.0/33", "not a valid subnet"),
+        ("2001:db8::/120", "Only IPv4"),
+        ("999.1.1.1-5", "not a valid address range"),
+        ("bad..name", "could not be resolved"),
+    ],
+)
+def test_bad_targets_are_refused_with_a_reason(text, message):
+    with pytest.raises(ValueError, match=message):
+        parse_targets(text)
+
+
+def test_host_limit():
+    assert len(parse_targets("192.0.2.0/24", limit=254)) == 254
+    with pytest.raises(ValueError, match="more than 100 hosts"):
+        parse_targets("192.0.2.0/24", limit=100)
+
+
+def test_ports():
+    assert parse_ports("20000") == [20000]
+    assert parse_ports("20010-20012, 20000, 20011") == [20000, 20010, 20011, 20012]
+    assert len(parse_ports(ALL_PORTS)) == 65535
+
+
+@pytest.mark.parametrize("text", ["", "0", "70000", "20-10", "http", "1-"])
+def test_bad_ports_are_refused(text):
+    with pytest.raises(ValueError):
+        parse_ports(text)
+
+
+def test_local_networks_always_offer_this_machine():
+    networks = local_networks()
+    assert networks[-1][1] == "127.0.0.1"
+    for _, value in networks:
+        assert parse_targets(value, limit=10**9)

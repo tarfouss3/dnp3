@@ -11,14 +11,19 @@ Python with a window, so the protocol itself is what you look at.
 
 ## Features
 
+- **Discover.** Scans a subnet for DNP3 outstations when you do not know the
+  host or the port, and reports the address of each one it finds.
 - **Connection bar.** Host, port (default 20000), master address (default 1)
   and outstation address (default 10).
-- **Find Address.** Discovers the outstation address when you do not know it.
+- **Find Address.** Finds the outstation address on one host and port.
 - **Points view.** Binary Inputs, Binary Output Status, Counters, Analog Inputs
-  and Analog Output Status, with decoded flags. Values update live and flash
-  when they change.
-- **Polling.** Integrity Poll (Class 0, 1, 2, 3), Event Poll (Class 1, 2, 3),
-  auto poll on an interval, and enable or disable unsolicited responses.
+  and Analog Output Status, with decoded flags. Each point shows the object it
+  arrived in, whether that was a static value or an event, which poll delivered
+  it, and its event class once that is known. Values update live and flash when
+  they change.
+- **Polling.** Integrity Poll (Class 0, 1, 2, 3), Event Poll (Class 1, 2, 3), a
+  poll of any single class, auto poll on an interval, and enable or disable
+  unsolicited responses.
 - **Event log.** Every event and every unsolicited response.
 - **Commands.** CROB latch and pulse on a binary output, or a setpoint on an
   analog output as a 16-bit integer, 32-bit integer, float or double, with
@@ -26,6 +31,9 @@ Python with a window, so the protocol itself is what you look at.
   (SUCCESS, NO_SELECT, NOT_SUPPORTED, ...) is shown.
 - **Frame view.** The hex of every request and response, decoded down to the
   single object. Select a field and its bytes light up in the hex.
+- **Secure Authentication aware.** Decodes the authentication objects and tells
+  you when an outstation asks for authentication. It cannot answer a challenge
+  yet. See [Secure Authentication](#secure-authentication).
 
 ## Install
 
@@ -54,6 +62,31 @@ $ dnp3-master --host 192.0.2.10 --port 20000 --master 1 --outstation 10
 
 ## Using it
 
+### Discover
+
+Press **Discover** when you do not know where the outstation is.
+
+- **Scan.** Pick one of your own subnets from the list, or type a subnet
+  (`192.0.2.0/24`), a range (`192.0.2.10-50`), a host, or several separated by
+  commas.
+- **Ports.** The default port 20000, ports and ranges of your choice, or all
+  65535.
+- **Addresses to try on a silent port.** The range of outstation addresses to
+  ask when an open port sends nothing on its own.
+
+![Discover](docs/discover.png)
+
+Every open port gets the same check as Find Address, so a result is a
+confirmed DNP3 outstation with its address, not just an open port. A port that
+is open but gives no DNP3 answer is listed in grey. Select a result and press
+**Use Selected** to fill the connection bar.
+
+When you scan all ports on more than a few hosts, the scan first finds the
+hosts that are up and only scans those.
+
+A scan connects to every open port it finds. Many outstations accept one master
+at a time, so a scan can disconnect a master that is already talking to them.
+
 ### Connect
 
 Fill in the connection bar and press **Connect**. With *Integrity poll on
@@ -78,6 +111,23 @@ The whole search is visible in the frame view: every Request Link Status that
 went out, and the one Link Status that came back.
 
 ![Find Address in the frame view](docs/find-address-frames.png)
+
+### Points
+
+Each row shows the latest value of a point and how it got here:
+
+- **Object** is the object that carried the value, such as `g30v1 static` or
+  `g32v1 event`. A static object is the current value (Class 0 data). An event
+  object is a recorded change (Class 1, 2 or 3 data).
+- **From** is what delivered it: a poll, or an unsolicited response.
+- **Class** is the event class of the point. A response does not say which
+  class an event belongs to, so the column fills in when an event for that
+  point arrives in a poll of a single class. Use **Class Poll** for that.
+
+An Integrity Poll returns the stored events first and the static values after
+them, so afterwards every point shows a static object. With unsolicited
+responses enabled, a point that changes shows an event object from
+`Unsolicited`, and the points that did not change keep what they had.
 
 ### Frame view
 
@@ -124,6 +174,31 @@ object it was carried in.
 A DNP3 response does not say which class an event belongs to, so the log shows
 the source instead.
 
+## Secure Authentication
+
+DNP3 Secure Authentication (SAv2 and SAv5) lets an outstation challenge a
+request and refuse it unless the master proves it holds a key.
+
+What dnp3-master does today:
+
+- It decodes the authentication messages in the frame view: the function codes
+  `AUTHENTICATE_REQ` and `AUTHENTICATE_RESP`, and the group 120 objects for the
+  challenge, reply, aggressive mode request, session key status request,
+  session key status, session key change, error and MAC. The remaining group
+  120 objects are named and shown as bytes.
+- When an outstation answers with a challenge or an authentication error, it
+  says so, with the user number, the MAC algorithm and the reason. A command
+  that was challenged reports `AUTHENTICATION REQUIRED`.
+
+What it does not do: answer the challenge. It has no update key and does not
+run the session key exchange, so an outstation with Secure Authentication will
+not carry out the requests it protects. Requests it does not protect, often
+reads, still work.
+
+The decoding was checked field by field against the Wireshark dissector. The
+behaviour on a challenge was tested against a simulated outstation, not a real
+one, because no open source outstation with Secure Authentication was available.
+
 ## Try it without an outstation
 
 `dev/outstation.py` is a small test outstation with three points of each type,
@@ -154,6 +229,7 @@ the Find Address sweep. Add `--verbose` to print every command it receives.
 | 60 | Class data |
 | 80 | Internal Indications |
 | 110, 111 | Octet String, static and event |
+| 120 | Secure Authentication, variations 1 to 7 and 9 |
 
 An object that is not in the table is shown as undecoded bytes, never dropped.
 
@@ -164,6 +240,8 @@ An object that is not in the table is shown as undecoded bytes, never dropped.
 - DNP3 has no authentication of its own. A command sent from this tool does the
   same thing as one sent from the real control centre. Use it only on equipment
   you own or are allowed to test.
+- Discover is a network scanner. Scan only networks you own or are allowed to
+  test.
 - TCP only for now.
 
 ## How it is built
