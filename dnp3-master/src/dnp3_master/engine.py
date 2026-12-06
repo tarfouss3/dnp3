@@ -26,7 +26,8 @@ from .commands import (
     pulse_defaults,
     select_task,
 )
-from .decode import IIN2, DecodedFrame, FrameDecoder, FrameSplitter, build_link_frame, iin_names
+from . import secauth
+from .decode import IIN2, MAC_ALGORITHMS, DecodedFrame, FrameDecoder, FrameSplitter, build_link_frame, iin_names
 from .discovery import failure_reason, probe_dnp3, scan
 
 DISCONNECTED = "disconnected"
@@ -39,6 +40,11 @@ IDLE_LISTEN = 0.15
 RESTART_BIT = 7
 LINK_STATUS_REPLY = 0x8B
 REFUSAL_BITS = 0x07
+CONFIRM = 0x00
+RESPONSE = 0x81
+UNSOLICITED_RESPONSE = 0x82
+UNS_BIT = 0x10
+REKEY_RETRY = 15.0
 
 logging.getLogger("dnp3").setLevel(logging.ERROR)
 
@@ -118,6 +124,193 @@ class TapChannel:
         await self._inner.write_all(data)
 
 
+class AuthFailed(MasterRunnerError):
+    def __init__(self, text: str, stage: str = "AUTHENTICATION FAILED") -> None:
+        super().__init__(text)
+        self.stage = stage
+
+
+def _clause(exc: Exception) -> str:
+    text = str(exc).rstrip(".")
+    return text[:1].lower() + text[1:]
+
+
+class _Raw:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    def to_bytes(self) -> bytes:
+        return self._data
+
+
+@dataclass
+class SecureRunner(MasterTcpRunner):
+    auth_user: int = 1
+    update_key: bytes | None = None
+    keys: secauth.SessionKeys | None = field(default=None, init=False, repr=False)
+    keyed_at: float = field(default=0.0, init=False, repr=False)
+    tried_at: float = field(default=0.0, init=False, repr=False)
+    summary: str = field(default="", init=False, repr=False)
+    replies: int = field(default=0, init=False, repr=False)
+    _last_request: bytes = field(default=b"", init=False, repr=False)
+    _last_confirm: bytes = field(default=b"", init=False, repr=False)
+    _held: bytes = field(default=b"", init=False, repr=False)
+
+    async def send(self, request, *, deadline: float | None = None) -> None:
+        data = request.to_bytes()
+        if len(data) >= 2 and data[1] != secauth.AUTH_REQUEST:
+            if data[1] == CONFIRM and data[0] & UNS_BIT:
+                self._last_confirm = data
+            else:
+                self._last_request = data
+        await super().send(request, deadline=deadline)
+
+    async def _read_fragment_bytes(self, deadline: float) -> bytes:
+        while True:
+            data = await super()._read_fragment_bytes(deadline)
+            if not secauth.is_auth_response(data):
+                return data
+            await self._answer(data, deadline)
+
+    async def _answer(self, fragment: bytes, deadline: float) -> None:
+        try:
+            variation, data = secauth.first_object(fragment)
+            if variation == 7:
+                failure = secauth.parse_failure(data)
+                if failure.code == 1:
+                    self.keys = None
+                    self.tried_at = 0.0
+                detail = f" ({failure.text})" if failure.text else ""
+                if failure.code == 7:
+                    raise AuthFailed(
+                        f"the outstation refused it: {failure.name}{detail}. "
+                        f"User {self.auth_user} is authenticated but is not allowed to do this",
+                        "NOT AUTHORIZED",
+                    )
+                raise AuthFailed(f"the outstation reported an authentication error: {failure.name}{detail}")
+            if variation != 1 or self.update_key is None:
+                return
+            challenge = secauth.parse_challenge(data)
+            unsolicited = bool(fragment[0] & UNS_BIT)
+            challenged = self._last_confirm if unsolicited else self._last_request
+            if self.keys is None:
+                if unsolicited:
+                    return
+                raise AuthFailed(
+                    "the outstation challenged it, and there are no session keys because the key exchange failed"
+                )
+            if not challenged:
+                return
+            value = secauth.mac(challenge.algorithm, self.keys.control, fragment, challenged)
+        except secauth.AuthError as exc:
+            raise AuthFailed(_clause(exc)) from exc
+        reply = secauth.challenge_reply(secauth.sequence_of(fragment), challenge.sequence, self.auth_user, value)
+        await super().send(_Raw(reply), deadline=deadline)
+        if unsolicited:
+            self._last_confirm = b""
+        else:
+            self._last_request = b""
+        self.replies += 1
+
+    def needs_keys(self) -> bool:
+        if self.update_key is None:
+            return False
+        now = time.monotonic()
+        if self.keys is not None:
+            return now - self.keyed_at > secauth.REKEY_SECONDS
+        return now - self.tried_at > REKEY_RETRY
+
+    async def _auth_exchange(self, request: bytes, deadline: float) -> bytes:
+        await super().send(_Raw(request), deadline=deadline)
+        while True:
+            data = await super()._read_fragment_bytes(deadline)
+            if len(data) < 2:
+                continue
+            if data[1] == UNSOLICITED_RESPONSE:
+                self._held = data
+                continue
+            if data[0] & UNS_BIT:
+                continue
+            if secauth.sequence_of(data) != secauth.sequence_of(request):
+                continue
+            if data[1] == RESPONSE:
+                raise AuthFailed(
+                    "the outstation answered the session key request with a plain response, "
+                    "so it does not seem to use Secure Authentication"
+                )
+            if secauth.is_auth_response(data):
+                return data
+
+    async def establish(self) -> None:
+        if self.update_key is None:
+            return
+        self._require_open()
+        self.tried_at = time.monotonic()
+        deadline = self._deadline(None)
+        try:
+            self.keys = await self._new_keys(deadline)
+        except (AuthFailed, ResponseTimeoutError):
+            self.keys = None
+            await self._release(deadline)
+            raise
+        except BaseException:
+            self.keys = None
+            raise
+        self.keyed_at = time.monotonic()
+        await self._release(deadline)
+
+    async def _release(self, deadline: float) -> None:
+        data, self._held = self._held, b""
+        if not data:
+            return
+        info = self.master.process_response(data)
+        if info is not None and info.is_unsolicited and info.con:
+            await self._send_confirm(info.sequence, uns=True, deadline=deadline)
+            self.master.on_confirm_sent()
+
+    async def _new_keys(self, deadline: float) -> secauth.SessionKeys:
+        try:
+            status = self._key_status(
+                await self._auth_exchange(
+                    secauth.status_request(self.master.next_request_sequence(), self.auth_user), deadline
+                )
+            )
+            keys = secauth.new_session_keys()
+            wrapped = secauth.wrap_keys(self.update_key, keys, status)
+            change = secauth.key_change(self.master.next_request_sequence(), status.sequence, self.auth_user, wrapped)
+            result = self._key_status(await self._auth_exchange(change, deadline))
+            if result.status != secauth.KEY_STATUS_OK:
+                raise AuthFailed(
+                    f"the outstation did not accept the session keys (key status {result.status_name}). "
+                    "The update key or the user number is probably wrong"
+                )
+            if not result.mac or result.mac != secauth.mac(result.mac_algorithm, keys.monitor, change):
+                raise AuthFailed(
+                    "the outstation accepted the session keys but its reply is not signed with them, "
+                    "so it cannot be trusted"
+                )
+        except secauth.AuthError as exc:
+            raise AuthFailed(_clause(exc)) from exc
+        self.summary = (
+            f"user {self.auth_user}, {secauth.WRAP_NAMES[status.wrap_algorithm]} key wrap, "
+            f"{MAC_ALGORITHMS.get(result.mac_algorithm, 'MAC algorithm ' + str(result.mac_algorithm))}"
+        )
+        return keys
+
+    def _key_status(self, fragment: bytes) -> secauth.KeyStatus:
+        variation, data = secauth.first_object(fragment)
+        if variation == 7:
+            failure = secauth.parse_failure(data)
+            detail = f" ({failure.text})" if failure.text else ""
+            raise AuthFailed(
+                f"the outstation refused the session key exchange: {failure.name}{detail}. "
+                "The update key or the user number is probably wrong"
+            )
+        if variation != 5:
+            raise AuthFailed(f"the outstation answered the session key exchange with g120v{variation}")
+        return secauth.parse_key_status(data)
+
+
 class Engine(QObject):
     state_changed = pyqtSignal(str, str)
     frame_decoded = pyqtSignal(object)
@@ -132,6 +325,7 @@ class Engine(QObject):
     scan_progress = pyqtSignal(int, int, str)
     scan_hit = pyqtSignal(object)
     scan_done = pyqtSignal(str)
+    secure_changed = pyqtSignal(bool, str)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -139,7 +333,7 @@ class Engine(QObject):
         self._thread = threading.Thread(target=self._run, name="dnp3-engine", daemon=True)
         self._thread.start()
         self._state = DISCONNECTED
-        self._runner: MasterTcpRunner | None = None
+        self._runner: SecureRunner | None = None
         self._master: Master | None = None
         self._channel: TapChannel | None = None
         self._lock: asyncio.Lock | None = None
@@ -159,6 +353,7 @@ class Engine(QObject):
         self._last_iin: int | None = None
         self._scan_stop: asyncio.Event | None = None
         self._auth_seen: str = ""
+        self._auth_failed = ""
         self._auth_notified = False
         self._answered = False
         self._refused: list[str] = []
@@ -177,8 +372,10 @@ class Engine(QObject):
     def state(self) -> str:
         return self._state
 
-    def connect_to(self, host: str, port: int, master: int, outstation: int, poll: bool) -> None:
-        self._submit(self._connect(host, port, master, outstation, poll))
+    def connect_to(
+        self, host: str, port: int, master: int, outstation: int, poll: bool, auth: tuple[int, bytes] | None = None
+    ) -> None:
+        self._submit(self._connect(host, port, master, outstation, poll, auth))
 
     def disconnect_from(self) -> None:
         self._submit(self._disconnect("Disconnected"))
@@ -340,6 +537,9 @@ class Engine(QObject):
             task.exception()
 
     def _on_auth(self, frame: DecodedFrame) -> None:
+        runner = self._runner
+        if runner is not None and runner.update_key is not None:
+            return
         for item in frame.auth:
             if item.variation == 1:
                 self._auth_seen = f"an authentication challenge ({item.text})"
@@ -352,11 +552,13 @@ class Engine(QObject):
                 self.notice.emit(
                     "warning",
                     f"This outstation uses DNP3 Secure Authentication. It answered with {self._auth_seen}. "
-                    "dnp3-master cannot answer challenges, so the outstation will not carry out requests it "
-                    "protects. Requests it does not protect, often reads, still work.",
+                    "No update key is set, so dnp3-master cannot answer and the outstation will not carry out "
+                    "requests it protects. Disconnect, open Secure Auth and enter the user number and update key.",
                 )
 
-    async def _connect(self, host: str, port: int, master: int, outstation: int, poll: bool) -> None:
+    async def _connect(
+        self, host: str, port: int, master: int, outstation: int, poll: bool, auth: tuple[int, bytes] | None = None
+    ) -> None:
         if self._state != DISCONNECTED:
             return
         if self._searching:
@@ -383,12 +585,14 @@ class Engine(QObject):
                 handler=DefaultSOEHandler(),
                 config=MasterConfig(address=master, outstation_address=outstation),
             )
-            self._runner = MasterTcpRunner(
+            self._runner = SecureRunner(
                 master=self._master,
                 host=host,
                 port=port,
                 channel=channel,
                 response_timeout=RESPONSE_TIMEOUT,
+                auth_user=auth[0] if auth else 1,
+                update_key=auth[1] if auth else None,
             )
             await self._runner.open()
         except (ChannelError, MasterRunnerError, OSError, TimeoutError) as exc:
@@ -411,6 +615,8 @@ class Engine(QObject):
             )
             self.answered.emit(False, "")
         self._idle_task = asyncio.create_task(self._idle())
+        if auth:
+            await self._exchange("Secure Authentication", None)
         if poll:
             await asyncio.sleep(0.4)
             if self._channel is channel:
@@ -451,6 +657,8 @@ class Engine(QObject):
                 async with self._lock:
                     try:
                         await runner.listen_unsolicited(timeout=IDLE_LISTEN)
+                    except AuthFailed as exc:
+                        self.notice.emit("error", f"Secure Authentication: {exc}.")
                     except (LinkError, ChannelError, MasterRunnerError, OSError) as exc:
                         await self._link_lost(exc)
                         return
@@ -487,7 +695,7 @@ class Engine(QObject):
             self.busy_changed.emit(True)
             try:
                 ok = await self._request(runner, label, call)
-                if ok and self._refused:
+                if ok and self._refused and call is not None:
                     self.notice.emit(
                         "warning",
                         f"{label}: the outstation refused it with {', '.join(self._refused)}. Nothing was changed.",
@@ -496,15 +704,23 @@ class Engine(QObject):
             finally:
                 self.busy_changed.emit(False)
 
-    async def _request(self, runner: MasterTcpRunner, label: str, call) -> bool:
-        self._label = label
+    async def _request(self, runner: SecureRunner, label: str, call) -> bool:
         self._auth_seen = ""
+        self._auth_failed = ""
         self._refused = []
         try:
-            await call(runner)
+            if runner.needs_keys():
+                await self._establish(runner)
+            self._label = label
+            if call is not None:
+                await call(runner)
             return True
         except ResponseTimeoutError:
             self.notice.emit("error", self._timeout_text(label))
+            return False
+        except AuthFailed as exc:
+            self._auth_failed = exc.stage
+            self.notice.emit("error", f"{label}: {exc}.")
             return False
         except (LinkError, ChannelError, OSError) as exc:
             await self._link_lost(exc)
@@ -512,6 +728,26 @@ class Engine(QObject):
         except MasterRunnerError as exc:
             self.notice.emit("error", f"{label}: {exc}")
             return False
+        finally:
+            self._label = ""
+
+    async def _establish(self, runner: SecureRunner) -> None:
+        self._label = "Secure Authentication"
+        try:
+            await runner.establish()
+        except ResponseTimeoutError:
+            self.secure_changed.emit(False, "")
+            self.notice.emit(
+                "error",
+                f"Secure Authentication: the outstation did not answer the session key request for user "
+                f"{runner.auth_user} within {RESPONSE_TIMEOUT:g} s, so there are no session keys. It may not know "
+                "this user number, or it may not use Secure Authentication. Requests it protects will fail.",
+            )
+        except AuthFailed as exc:
+            self.secure_changed.emit(False, "")
+            self.notice.emit("error", f"Secure Authentication: {exc}. Requests the outstation protects will fail.")
+        else:
+            self.secure_changed.emit(True, runner.summary)
         finally:
             self._label = ""
 
@@ -525,7 +761,8 @@ class Engine(QObject):
         if self._auth_seen:
             return (
                 f"{label}: the outstation answered with {self._auth_seen} instead of doing it. "
-                "It uses DNP3 Secure Authentication, which dnp3-master cannot answer."
+                "It uses DNP3 Secure Authentication. Disconnect, open Secure Auth and enter the user number "
+                "and update key."
             )
         if self._warned:
             seen = ", ".join(str(address) for address in sorted(self._warned))
@@ -604,6 +841,9 @@ class Engine(QObject):
             ok = await self._request(runner, f"{name.title()} command", lambda r: r.request(build()))
             if self._auth_seen and not self._echoes:
                 result.stages.append((name, "AUTHENTICATION REQUIRED"))
+                return False
+            if self._auth_failed:
+                result.stages.append((name, self._auth_failed))
                 return False
             if not ok:
                 result.error = f"{name}: no usable response"

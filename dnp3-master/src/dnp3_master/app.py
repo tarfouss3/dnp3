@@ -36,6 +36,7 @@ from .panels import (
     FindAddressDialog,
     FramesPanel,
     PointsPanel,
+    SecureAuthDialog,
 )
 from .theme import current_theme
 
@@ -61,6 +62,10 @@ class MainWindow(QMainWindow):
         self.state = DISCONNECTED
         self.tx = 0
         self.rx = 0
+        self.auth_enabled = False
+        self.auth_user = 1
+        self.auth_key = b""
+        self.auth_key_text = ""
         self.setWindowTitle("DNP3 Master")
         self.resize(1500, 900)
 
@@ -80,6 +85,10 @@ class MainWindow(QMainWindow):
         self.discover.setToolTip("Scan a subnet for DNP3 outstations when you do not know the host or the port")
         self.find = QPushButton("Find Address")
         self.find.setToolTip("Find the outstation address on this host and port when you do not know it")
+        self.secure = QPushButton("Secure Auth: off")
+        self.secure.setToolTip(
+            "Set the user number and update key for an outstation that uses DNP3 Secure Authentication"
+        )
         self.connect_button = QPushButton("Connect")
         self.connect_button.setDefault(True)
         self.connect_button.setMinimumWidth(110)
@@ -98,6 +107,7 @@ class MainWindow(QMainWindow):
         connection.addWidget(QLabel("Outstation address"))
         connection.addWidget(self.outstation)
         connection.addWidget(self.find)
+        connection.addWidget(self.secure)
         connection.addWidget(_separator())
         connection.addWidget(self.lamp)
         connection.addWidget(self.connect_button)
@@ -206,6 +216,12 @@ class MainWindow(QMainWindow):
 
         self.iin_label = QLabel("IIN: none received")
         self.counter_label = QLabel("TX 0   RX 0")
+        self.secure_label = QLabel("")
+        self.secure_separator = _separator()
+        self.secure_label.hide()
+        self.secure_separator.hide()
+        self.statusBar().addPermanentWidget(self.secure_label)
+        self.statusBar().addPermanentWidget(self.secure_separator)
         self.statusBar().addPermanentWidget(self.iin_label)
         self.statusBar().addPermanentWidget(_separator())
         self.statusBar().addPermanentWidget(self.counter_label)
@@ -213,6 +229,7 @@ class MainWindow(QMainWindow):
 
         self.connect_button.clicked.connect(self._toggle_connection)
         self.find.clicked.connect(self._open_find)
+        self.secure.clicked.connect(self._open_secure)
         self.discover.clicked.connect(self._open_discover)
         self.integrity.clicked.connect(self.engine.integrity_poll)
         self.event.clicked.connect(self.engine.event_poll)
@@ -243,6 +260,7 @@ class MainWindow(QMainWindow):
         self.engine.discovery_done.connect(self._discovery_done)
         self.engine.scan_done.connect(self._scan_done)
         self.engine.answered.connect(self._answered)
+        self.engine.secure_changed.connect(self._secure_changed)
 
         self._load_settings()
         self._apply_state(DISCONNECTED)
@@ -284,7 +302,12 @@ class MainWindow(QMainWindow):
             self.points.clear()
             self._apply_state(CONNECTING)
             self.engine.connect_to(
-                host, port, self.master.value(), self.outstation.value(), self.poll_on_connect.isChecked()
+                host,
+                port,
+                self.master.value(),
+                self.outstation.value(),
+                self.poll_on_connect.isChecked(),
+                (self.auth_user, self.auth_key) if self.auth_enabled else None,
             )
         elif self.state == CONNECTED:
             self.engine.disconnect_from()
@@ -322,7 +345,11 @@ class MainWindow(QMainWindow):
         for widget in (self.host, self.port, self.master, self.outstation):
             widget.setEnabled(idle)
         self.find.setEnabled(idle)
+        self.secure.setEnabled(idle)
         self.discover.setEnabled(idle)
+        if not connected:
+            self.secure_label.hide()
+            self.secure_separator.hide()
         self.connect_button.setEnabled(connected or idle)
         self.connect_button.setText("Disconnect" if connected else "Connecting..." if state == CONNECTING else "Connect")
         if connected and self.alive:
@@ -411,6 +438,28 @@ class MainWindow(QMainWindow):
             f"QLabel {{ border: none; color: {color.name()}; }}"
         )
         self.banner_box.show()
+
+    def _open_secure(self) -> None:
+        dialog = SecureAuthDialog(self.auth_enabled, self.auth_user, self.auth_key_text, self)
+        if dialog.exec() != SecureAuthDialog.DialogCode.Accepted:
+            return
+        self.auth_enabled = dialog.enabled.isChecked()
+        self.auth_user = dialog.user.value()
+        self.auth_key_text = dialog.key_edit.text().strip()
+        self.auth_key = dialog.key
+        self.secure.setText(f"Secure Auth: user {self.auth_user}" if self.auth_enabled else "Secure Auth: off")
+
+    def _secure_changed(self, active: bool, summary: str) -> None:
+        if self.state != CONNECTED:
+            return
+        if active:
+            self.secure_label.setText(f"Secure Auth: session keys set, {summary}")
+            self.secure_label.setStyleSheet(f"color: {self.theme.ok.name()};")
+        else:
+            self.secure_label.setText("Secure Auth: no session keys")
+            self.secure_label.setStyleSheet(f"color: {self.theme.error.name()};")
+        self.secure_label.show()
+        self.secure_separator.show()
 
     def _open_find(self) -> None:
         host, port = self._target()

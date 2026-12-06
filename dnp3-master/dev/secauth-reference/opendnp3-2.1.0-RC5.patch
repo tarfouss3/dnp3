@@ -1,0 +1,134 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4d932bb3c..b28f5331d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -67,7 +67,7 @@ else()
+ 	set(LIB_TYPE SHARED)
+   endif()
+ 
+-  set(CMAKE_CXX_FLAGS "-Wall -std=c++11")
++  set(CMAKE_CXX_FLAGS "-w -std=c++11 -include functional -include string -include cstdint")
+ 
+   # different release and debug flags
+   set(CMAKE_CXX_FLAGS_RELEASE "-O3")
+diff --git a/cpp/examples/secauth/master/main.cpp b/cpp/examples/secauth/master/main.cpp
+index bc48336ed..866539716 100644
+--- a/cpp/examples/secauth/master/main.cpp
++++ b/cpp/examples/secauth/master/main.cpp
+@@ -77,7 +77,7 @@ int main(int argc, char* argv[])
+ 	manager.AddLogSubscriber(ConsoleLogger::Instance());
+ 
+ 	// Connect via a TCPClient socket to a outstation
+-	auto pChannel = manager.AddTCPClient("tcpclient", FILTERS, ChannelRetry::Default(), "127.0.0.1", "0.0.0.0", 20000);
++	auto pChannel = manager.AddTCPClient("tcpclient", FILTERS, ChannelRetry::Default(), "127.0.0.1", "0.0.0.0", (argc > 1) ? static_cast<uint16_t>(std::stoi(argv[1])) : 20030);
+ 
+ 	// Optionally, you can bind listeners to the channel to get state change notifications
+ 	// This listener just prints the changes to the console
+@@ -111,7 +111,7 @@ int main(int argc, char* argv[])
+ 	               );
+ 
+ 	// configure a user with a trivial update key for demo purposes
+-	pMaster->AddUser(User::Default(), UpdateKey(0xFF, KeyWrapAlgorithm::AES_128));
++	pMaster->AddUser(User::Default(), UpdateKey(0xFF, (argc > 2 && std::string(argv[2]) == "aes256") ? KeyWrapAlgorithm::AES_256 : KeyWrapAlgorithm::AES_128));
+ 
+ 	// do an integrity poll (Class 3/2/1/0) once per minute
+ 	//auto integrityScan = pMaster->AddClassScan(ClassField::AllClasses(), TimeDuration::Minutes(1));
+diff --git a/cpp/examples/secauth/outstation/main.cpp b/cpp/examples/secauth/outstation/main.cpp
+index d944b32cb..5e2964e11 100644
+--- a/cpp/examples/secauth/outstation/main.cpp
++++ b/cpp/examples/secauth/outstation/main.cpp
+@@ -64,6 +64,12 @@ int main(int argc, char* argv[])
+ 	// You can add all the communication logging by uncommenting below.
+ 	const uint32_t FILTERS = levels::NORMAL | levels::ALL_APP_COMMS;
+ 
++	const uint16_t port = (argc > 1) ? static_cast<uint16_t>(std::stoi(argv[1])) : 20030;
++	const std::string hmac = (argc > 2) ? argv[2] : "sha256-16";
++	const std::string wrap = (argc > 3) ? argv[3] : "aes128";
++	const std::string mode = (argc > 4) ? argv[4] : "optional";
++	const std::string perms = (argc > 5) ? argv[5] : "all";
++
+ 	// application instance the outstation session runs against
+ 	OutstationApplication application;
+ 
+@@ -81,7 +87,7 @@ int main(int argc, char* argv[])
+ 	manager.AddLogSubscriber(ConsoleLogger::Instance());
+ 
+ 	// Create a TCP server (listener)
+-	auto pChannel = manager.AddTCPServer("server", FILTERS, ChannelRetry::Default(), "0.0.0.0", 20000);
++	auto pChannel = manager.AddTCPServer("server", FILTERS, ChannelRetry::Default(), "127.0.0.1", port);
+ 
+ 	// Optionally, you can bind listeners to the channel to get state change notifications
+ 	// This listener just prints the changes to the console
+@@ -109,7 +115,9 @@ int main(int argc, char* argv[])
+ 	config.link.RemoteAddr = 1;
+ 
+ 	// only challenge function codes defined to be critical by 1815
+-	config.auth.functions = CriticalFunctions::AuthOptional();
++	config.auth.functions = (mode == "everything") ? CriticalFunctions::AuthEverything() : CriticalFunctions::AuthOptional();
++	config.auth.hmacMode = (hmac == "sha1-10") ? HMACMode::SHA1_TRUNC_10 : (hmac == "sha1-8") ? HMACMode::SHA1_TRUNC_8 : (hmac == "sha256-8") ? HMACMode::SHA256_TRUNC_8 : HMACMode::SHA256_TRUNC_16;
++	std::cout << "port " << port << " hmac " << hmac << " wrap " << wrap << " mode " << mode << std::endl;
+ 
+ 	// Create a new outstation with a log level, command handler, and
+ 	// config info this	returns a thread-safe interface used for
+@@ -127,8 +135,8 @@ int main(int argc, char* argv[])
+ 	        opendnp3::User::Default(),
+ 	        "bob",
+ 	        // so that the default user can do the initial startup handshaking
+-	        Permissions::Allowed(FunctionCode::WRITE, FunctionCode::DISABLE_UNSOLICITED, FunctionCode::ENABLE_UNSOLICITED),
+-	        UpdateKey(0xFF, KeyWrapAlgorithm::AES_128)
++	        (perms == "limited") ? Permissions::Allowed(FunctionCode::WRITE, FunctionCode::DISABLE_UNSOLICITED, FunctionCode::ENABLE_UNSOLICITED) : Permissions::AllowAll(),
++	        UpdateKey(0xFF, (wrap == "aes256") ? KeyWrapAlgorithm::AES_256 : KeyWrapAlgorithm::AES_128)
+ 	    )
+ 	);
+ 
+@@ -147,6 +155,10 @@ int main(int argc, char* argv[])
+ 		std::cout << "Enter one or more measurement changes then press <enter>" << std::endl;
+ 		std::cout << "c = counter, b = binary, d = doublebit, a = analog, x = exit" << std::endl;
+ 		std::cin >> input;
++		if (!std::cin)
++		{
++			while (true) std::this_thread::sleep_for(std::chrono::hours(1));
++		}
+ 
+ 		MeasUpdate tx(pOutstation, UTCTimeSource::Instance().Now());
+ 		for (char & c : input)
+diff --git a/cpp/libs/src/osslcrypto/GenericHMAC.cpp b/cpp/libs/src/osslcrypto/GenericHMAC.cpp
+index dc483c253..33dce202f 100644
+--- a/cpp/libs/src/osslcrypto/GenericHMAC.cpp
++++ b/cpp/libs/src/osslcrypto/GenericHMAC.cpp
+@@ -44,14 +44,13 @@ RSlice CalculateHMAC(
+ 		return RSlice();
+ 	}
+ 
+-	HMAC_CTX ctx;
+-	HMAC_CTX_init(&ctx);
++	HMAC_CTX* pctx = HMAC_CTX_new();
+ 	auto cleanup = Finally([&]()
+ 	{
+-		HMAC_CTX_cleanup(&ctx);
++		HMAC_CTX_free(pctx);
+ 	});
+ 
+-	if (HMAC_Init_ex(&ctx, key, key.Size(), md, nullptr) == 0)
++	if (HMAC_Init_ex(pctx, key, key.Size(), md, nullptr) == 0)
+ 	{
+ 		ec = make_error_code(errors::OPENSSL_HMAC_INIT_EX_ERROR);
+ 		return RSlice();
+@@ -59,7 +58,7 @@ RSlice CalculateHMAC(
+ 
+ 	for (auto & bytes : data)
+ 	{
+-		if (HMAC_Update(&ctx, bytes, bytes.Size()) == 0)
++		if (HMAC_Update(pctx, bytes, bytes.Size()) == 0)
+ 		{
+ 			ec = make_error_code(errors::OPENSSL_HMAC_UPDATE_ERROR);
+ 			return RSlice();
+@@ -67,7 +66,7 @@ RSlice CalculateHMAC(
+ 	}
+ 
+ 	unsigned int length = 0;
+-	if (HMAC_Final(&ctx, output, &length) == 0)
++	if (HMAC_Final(pctx, output, &length) == 0)
+ 	{
+ 		ec = make_error_code(errors::OPENSSL_HMAC_FINAL_ERROR);
+ 		return RSlice();

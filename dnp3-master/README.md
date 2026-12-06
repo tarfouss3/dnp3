@@ -32,9 +32,10 @@ Python with a window, so the protocol itself is what you look at.
   shown.
 - **Frame view.** The hex of every request and response, decoded down to the
   single object. Select a field and its bytes light up in the hex.
-- **Secure Authentication aware.** Decodes the authentication objects and tells
-  you when an outstation asks for authentication. It cannot answer a challenge
-  yet. See [Secure Authentication](#secure-authentication).
+- **Secure Authentication.** With the user number and update key of the
+  outstation it sets up session keys and answers the challenges (SAv5). Every
+  authentication message is decoded in the frame view. See
+  [Secure Authentication](#secure-authentication).
 
 ## Install
 
@@ -209,28 +210,59 @@ the source instead.
 
 ## Secure Authentication
 
-DNP3 Secure Authentication (SAv2 and SAv5) lets an outstation challenge a
-request and refuse it unless the master proves it holds a key.
+DNP3 Secure Authentication lets an outstation challenge a request and refuse it
+unless the master proves it holds a key. dnp3-master implements the master side
+of version 5 (SAv5, IEEE 1815-2012) with a pre-shared update key.
 
-What dnp3-master does today:
+To use it, press **Secure Auth** before you connect, tick **Use Secure
+Authentication** and enter the user number and the update key that are
+configured on the outstation. The key is 32 hex digits for AES-128 or 64 for
+AES-256. It is kept in memory only and is never saved.
 
-- It decodes the authentication messages in the frame view: the function codes
-  `AUTHENTICATE_REQ` and `AUTHENTICATE_RESP`, and the group 120 objects for the
-  challenge, reply, aggressive mode request, session key status request,
-  session key status, session key change, error and MAC. The remaining group
-  120 objects are named and shown as bytes.
-- When an outstation answers with a challenge or an authentication error, it
-  says so, with the user number, the MAC algorithm and the reason. A command
-  that was challenged reports `AUTHENTICATION REQUIRED`.
+What happens then:
 
-What it does not do: answer the challenge. It has no update key and does not
-run the session key exchange, so an outstation with Secure Authentication will
-not carry out the requests it protects. Requests it does not protect, often
-reads, still work.
+- On connect the master asks for the session key status, creates a control and
+  a monitor session key, wraps them with the update key (AES key wrap, RFC
+  3394) and sends the session key change. It checks that the outstation signs
+  its answer with the new monitor key. The status bar then shows
+  `Secure Auth: session keys set` with the key wrap and MAC algorithm in use.
+- When the outstation challenges a request, the master answers with the MAC it
+  asked for and the outstation carries the request out. Challenges to the
+  confirms of unsolicited responses are answered too.
+- The session keys are replaced every 10 minutes, and straight away when the
+  outstation reports that authentication failed.
+- Supported MAC algorithms: HMAC-SHA-1 truncated to 4, 8 or 10 octets and
+  HMAC-SHA-256 truncated to 8 or 16 octets. The 4 octet one could not be
+  tested, the test outstation does not offer it.
 
-The decoding was checked field by field against the Wireshark dissector. The
-behaviour on a challenge was tested against a simulated outstation, not a real
-one, because no open source outstation with Secure Authentication was available.
+What you see when it goes wrong:
+
+- A wrong update key or user number: `Secure Auth: no session keys` and the
+  reason the outstation gave.
+- A user that is authenticated but not allowed to do something: the command
+  reports `NOT AUTHORIZED`.
+- No key entered and the outstation challenges: the command reports
+  `AUTHENTICATION REQUIRED` and a notice names the user number and MAC
+  algorithm the outstation asked for.
+
+Every authentication message is decoded in the frame view: the function codes
+`AUTHENTICATE_REQ` and `AUTHENTICATE_RESP`, and the group 120 objects for the
+challenge, reply, aggressive mode request, session key status request, session
+key status, session key change, error and MAC. The remaining group 120 objects
+are named and shown as bytes.
+
+Not supported: aggressive mode, changing the update key over the link (group
+120 variations 10 to 15), AES-GMAC, and challenging the outstation from the
+master side. Version 2 (SAv2) is not tested.
+
+How it was tested: against the Secure Authentication outstation of opendnp3
+2.1.0-RC5, the last opendnp3 code that had SAv5. The unit tests replay two
+exchanges recorded between that outstation and the opendnp3 master, and check
+that dnp3-master produces the same bytes. The live tests run the tool against
+the outstation with each MAC algorithm, AES-128 and AES-256, a wrong key, an
+unknown user, a user without permission, and an outstation that challenges
+every function code. It has not been tested against a commercial device.
+`dev/secauth-reference` has the steps to build that outstation.
 
 ## Try it without an outstation
 
@@ -284,6 +316,9 @@ An object that is not in the table is shown as undecoded bytes, never dropped.
 - [dnp3py](https://pypi.org/project/dnp3py/) is the protocol engine: link
   reset, sequencing, confirms and polling. The command objects are built in
   `dnp3_master/commands.py`.
+- Secure Authentication is in `dnp3_master/secauth.py`, which builds and checks
+  the group 120 messages, and in the runner in `dnp3_master/engine.py`, which
+  runs the key exchange and answers challenges.
 - Every byte in both directions is copied from the TCP channel and decoded by
   `dnp3_master/decode.py`, which has no dependency on dnp3py. The points, the
   events, the command status and the frame view all come from that one decoder,

@@ -28,6 +28,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from . import secauth
 from .commands import pulse_defaults
 from .decode import KIND_LABELS, DecodedFrame, Measurement, Node, format_time
 from .discovery import ALL_PORTS, DEFAULT_PORT, MAX_HOSTS, MAX_HOSTS_ALL_PORTS, local_networks, parse_ports, parse_targets
@@ -625,6 +626,72 @@ class DetailPanel(QSplitter):
             line = min(selected) // 16
             visible = self.hex.viewport().height()
             self.hex.verticalScrollBar().setValue(max(0, int(line * spacing - visible / 2 + spacing)))
+
+
+class SecureAuthDialog(QDialog):
+    def __init__(self, enabled: bool, user: int, key_text: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.key = b""
+        self.setWindowTitle("Secure Authentication")
+        self.setMinimumWidth(580)
+        intro = QLabel(
+            "Some outstations protect controls and writes with DNP3 Secure Authentication version 5. "
+            "They answer a protected request with a challenge and only carry it out when the master proves "
+            "it knows the key.\n\n"
+            "Enter the user number and the update key that are configured on the outstation. "
+            "When it connects, dnp3-master sets up session keys with them and then answers every challenge. "
+            "The key is kept in memory only and is not saved."
+        )
+        intro.setWordWrap(True)
+        intro.setMinimumHeight(intro.heightForWidth(540))
+        self.enabled = QCheckBox("Use Secure Authentication")
+        self.enabled.setChecked(enabled)
+        self.user = QSpinBox()
+        self.user.setRange(0, 65535)
+        self.user.setValue(user)
+        self.user.setToolTip("The default user in DNP3 Secure Authentication is number 1")
+        self.key_edit = QLineEdit(key_text)
+        self.key_edit.setFont(mono_font())
+        self.key_edit.setPlaceholderText("32 hex digits for AES-128 or 64 for AES-256")
+        form = QFormLayout()
+        form.addRow("User number", self.user)
+        form.addRow("Update key", self.key_edit)
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+        self.status.setMinimumHeight(self.status.fontMetrics().lineSpacing() * 2)
+        self.status.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.ok = QPushButton("OK")
+        self.ok.setDefault(True)
+        self.cancel = QPushButton("Cancel")
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        buttons.addWidget(self.ok)
+        buttons.addWidget(self.cancel)
+        layout = QVBoxLayout(self)
+        layout.setSpacing(12)
+        layout.addWidget(intro)
+        layout.addWidget(self.enabled)
+        layout.addLayout(form)
+        layout.addWidget(self.status)
+        layout.addLayout(buttons)
+        self.enabled.toggled.connect(self._toggled)
+        self.ok.clicked.connect(self._accept)
+        self.cancel.clicked.connect(self.reject)
+        self._toggled(enabled)
+
+    def _toggled(self, enabled: bool) -> None:
+        self.user.setEnabled(enabled)
+        self.key_edit.setEnabled(enabled)
+        self.status.setText("")
+
+    def _accept(self) -> None:
+        if self.enabled.isChecked():
+            try:
+                self.key = secauth.parse_update_key(self.key_edit.text())
+            except secauth.AuthError as exc:
+                self.status.setText(str(exc))
+                return
+        self.accept()
 
 
 class FindAddressDialog(QDialog):
