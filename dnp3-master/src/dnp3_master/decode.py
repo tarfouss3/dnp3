@@ -193,6 +193,11 @@ GROUP_NAMES = {
 }
 
 SECURITY_STATS = {(121, 1): False, (122, 1): False, (122, 2): True}
+SECURITY_STAT_TITLES = {
+    (121, 1): "Security Statistic 32-bit with flag",
+    (122, 1): "Security Statistic Event 32-bit with flag",
+    (122, 2): "Security Statistic Event 32-bit with flag and time",
+}
 SECURITY_STAT_NAMES = [
     "Unexpected messages",
     "Authorization failures",
@@ -1143,6 +1148,8 @@ class FrameDecoder:
             return SPECS[key].label
         if key in PACKED:
             return PACKED[key][1]
+        if key in SECURITY_STAT_TITLES:
+            return SECURITY_STAT_TITLES[key]
         if key == (12, 1):
             return "Control Relay Output Block"
         if key in ANALOG_COMMANDS:

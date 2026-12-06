@@ -110,6 +110,7 @@ def test_security_statistics_are_decoded():
     application = next(node for node in frame.tree if node.name == "Application Layer")
     header = next(node for node in application.children if node.name.startswith("Object g121v1"))
     first = next(child for child in header.children if child.name == "[5]")
+    assert header.value == "Security Statistic 32-bit with flag"
     assert first.value == "42  (Total messages sent)  [ONLINE]"
     assert {child.name: child.value for child in first.children}["Association ID"] == "0"
 
