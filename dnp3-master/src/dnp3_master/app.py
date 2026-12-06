@@ -228,6 +228,7 @@ class MainWindow(QMainWindow):
         self.points.point_selected.connect(self.command.select_point)
         self.frames.frame_selected.connect(self.detail.show_frame)
         self.frames.cleared.connect(self._frames_cleared)
+        self.events.cleared.connect(self._events_counted)
         QShortcut(QKeySequence("Ctrl+I"), self, activated=self._shortcut_integrity)
         QShortcut(QKeySequence("Ctrl+E"), self, activated=self._shortcut_event)
 
@@ -393,6 +394,9 @@ class MainWindow(QMainWindow):
     def _measurements(self, measurements: list, source: str) -> None:
         self.points.update_points(measurements, source)
         self.events.add(measurements, source)
+        self._events_counted()
+
+    def _events_counted(self) -> None:
         count = self.events.count
         self.tabs.setTabText(1, f"Events ({count})" if count else "Events")
 

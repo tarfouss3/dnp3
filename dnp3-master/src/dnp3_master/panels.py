@@ -421,6 +421,8 @@ class FramesPanel(QWidget):
 
 
 class EventsPanel(QWidget):
+    cleared = pyqtSignal()
+
     def __init__(self, theme: Theme) -> None:
         super().__init__()
         self.theme = theme
@@ -449,6 +451,7 @@ class EventsPanel(QWidget):
         self.tree.clear()
         self.count = 0
         self.info.setText("Events and unsolicited responses appear here.")
+        self.cleared.emit()
 
     def add(self, measurements: list[Measurement], source: str) -> None:
         events = [m for m in measurements if m.event or source == "Unsolicited"]
