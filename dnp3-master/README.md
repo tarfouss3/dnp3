@@ -227,8 +227,9 @@ What happens then:
   its answer with the new monitor key. The status bar then shows
   `Secure Auth: session keys set` with the key wrap and MAC algorithm in use.
 - When the outstation challenges a request, the master answers with the MAC it
-  asked for and the outstation carries the request out. Challenges to the
-  confirms of unsolicited responses are answered too.
+  asked for and the outstation carries the request out. Challenges to confirms
+  are answered too. The master finishes one challenge before it sends anything
+  else, because an outstation that waits for a reply discards other messages.
 - The session keys are replaced every 10 minutes, and straight away when the
   outstation reports that authentication failed.
 - Supported MAC algorithms: HMAC-SHA-1 truncated to 4, 8 or 10 octets and
@@ -261,7 +262,9 @@ exchanges recorded between that outstation and the opendnp3 master, and check
 that dnp3-master produces the same bytes. The live tests run the tool against
 the outstation with each MAC algorithm, AES-128 and AES-256, a wrong key, an
 unknown user, a user without permission, and an outstation that challenges
-every function code. It has not been tested against a commercial device.
+every function code, including a one minute run with a poll every half second,
+commands and unsolicited events at the same time. It has not been tested
+against a commercial device.
 `dev/secauth-reference` has the steps to build that outstation.
 
 ## Try it without an outstation
@@ -297,6 +300,7 @@ the Find Address sweep. Add `--verbose` to print every command it receives.
 | 80 | Internal Indications |
 | 110, 111 | Octet String, static and event |
 | 120 | Secure Authentication, variations 1 to 7 and 9 |
+| 121, 122 | Security Statistic, static and event |
 
 An object that is not in the table is shown as undecoded bytes, never dropped.
 

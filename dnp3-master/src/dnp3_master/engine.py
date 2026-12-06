@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import hmac
 import time
+from collections import deque
 from dataclasses import dataclass, field
 
 from dnp3.application.builder import build_all_objects_request, build_write_request
@@ -45,6 +47,10 @@ RESPONSE = 0x81
 UNSOLICITED_RESPONSE = 0x82
 UNS_BIT = 0x10
 REKEY_RETRY = 15.0
+SENT_KEPT = 8
+CONFIRM_WAIT = 0.2
+CONFIRM_WAIT_KNOWN = 1.0
+PENDING_WAIT = 0.05
 
 logging.getLogger("dnp3").setLevel(logging.ERROR)
 
@@ -130,6 +136,10 @@ class AuthFailed(MasterRunnerError):
         self.stage = stage
 
 
+def _sent_key(fragment: bytes) -> tuple[bool, int]:
+    return bool(fragment[0] & UNS_BIT), fragment[0] & 0x0F
+
+
 def _clause(exc: Exception) -> str:
     text = str(exc).rstrip(".")
     return text[:1].lower() + text[1:]
@@ -152,25 +162,72 @@ class SecureRunner(MasterTcpRunner):
     tried_at: float = field(default=0.0, init=False, repr=False)
     summary: str = field(default="", init=False, repr=False)
     replies: int = field(default=0, init=False, repr=False)
-    _last_request: bytes = field(default=b"", init=False, repr=False)
-    _last_confirm: bytes = field(default=b"", init=False, repr=False)
+    confirms_challenged: bool | None = field(default=None, init=False, repr=False)
+    _sent: dict[tuple[bool, int], bytes] = field(default_factory=dict, init=False, repr=False)
+    _queued: deque[bytes] = field(default_factory=deque, init=False, repr=False)
     _held: bytes = field(default=b"", init=False, repr=False)
+    _inflight: tuple[bool, int] | None = field(default=None, init=False, repr=False)
+    _challenged: set[int] = field(default_factory=set, init=False, repr=False)
+
+    async def request(self, request):
+        try:
+            return await super().request(request)
+        finally:
+            self._inflight = None
 
     async def send(self, request, *, deadline: float | None = None) -> None:
         data = request.to_bytes()
         if len(data) >= 2 and data[1] != secauth.AUTH_REQUEST:
-            if data[1] == CONFIRM and data[0] & UNS_BIT:
-                self._last_confirm = data
-            else:
-                self._last_request = data
+            key = _sent_key(data)
+            self._sent.pop(key, None)
+            self._sent[key] = data
+            while len(self._sent) > SENT_KEPT:
+                del self._sent[next(iter(self._sent))]
+            if data[1] != CONFIRM:
+                self._inflight = key
         await super().send(request, deadline=deadline)
 
     async def _read_fragment_bytes(self, deadline: float) -> bytes:
         while True:
+            if self._queued:
+                return self._queued.popleft()
             data = await super()._read_fragment_bytes(deadline)
             if not secauth.is_auth_response(data):
+                self._seen(data)
                 return data
             await self._answer(data, deadline)
+
+    def _seen(self, fragment: bytes) -> None:
+        if fragment and not fragment[0] & UNS_BIT:
+            self._inflight = None
+
+    async def _await_challenge(self, window: float, deadline: float, stop_on_response: bool = False) -> bool:
+        limit = asyncio.get_running_loop().time() + window
+        while True:
+            try:
+                data = await super()._read_fragment_bytes(limit)
+            except ResponseTimeoutError:
+                return False
+            if secauth.is_auth_response(data):
+                await self._answer(data, max(deadline, limit))
+                return True
+            self._seen(data)
+            self._queued.append(data)
+            if stop_on_response and self._inflight is None:
+                return False
+
+    async def _send_confirm(self, sequence: int, *, uns: bool, deadline: float) -> None:
+        if self.keys is not None and uns and self._inflight is not None:
+            sent = self._sent.get(self._inflight)
+            known = sent is not None and sent[1] in self._challenged
+            await self._await_challenge(CONFIRM_WAIT_KNOWN if known else PENDING_WAIT, deadline, True)
+        await super()._send_confirm(sequence, uns=uns, deadline=deadline)
+        if self.keys is None or self.confirms_challenged is False:
+            return
+        window = CONFIRM_WAIT_KNOWN if self.confirms_challenged else CONFIRM_WAIT
+        answered = await self._await_challenge(window, deadline)
+        if not answered and self.confirms_challenged is None:
+            self.confirms_challenged = False
 
     async def _answer(self, fragment: bytes, deadline: float) -> None:
         try:
@@ -191,25 +248,28 @@ class SecureRunner(MasterTcpRunner):
             if variation != 1 or self.update_key is None:
                 return
             challenge = secauth.parse_challenge(data)
-            unsolicited = bool(fragment[0] & UNS_BIT)
-            challenged = self._last_confirm if unsolicited else self._last_request
+            key = _sent_key(fragment)
+            challenged = self._sent.get(key)
+            if challenged is not None:
+                self._challenged.add(challenged[1])
+                if challenged[1] == CONFIRM:
+                    self.confirms_challenged = True
+                if key == self._inflight:
+                    self._inflight = None
             if self.keys is None:
-                if unsolicited:
+                if challenged is None or challenged[1] == CONFIRM:
                     return
                 raise AuthFailed(
                     "the outstation challenged it, and there are no session keys because the key exchange failed"
                 )
-            if not challenged:
+            if challenged is None:
                 return
             value = secauth.mac(challenge.algorithm, self.keys.control, fragment, challenged)
         except secauth.AuthError as exc:
             raise AuthFailed(_clause(exc)) from exc
         reply = secauth.challenge_reply(secauth.sequence_of(fragment), challenge.sequence, self.auth_user, value)
         await super().send(_Raw(reply), deadline=deadline)
-        if unsolicited:
-            self._last_confirm = b""
-        else:
-            self._last_request = b""
+        self._sent.pop(key, None)
         self.replies += 1
 
     def needs_keys(self) -> bool:
@@ -284,7 +344,8 @@ class SecureRunner(MasterTcpRunner):
                     f"the outstation did not accept the session keys (key status {result.status_name}). "
                     "The update key or the user number is probably wrong"
                 )
-            if not result.mac or result.mac != secauth.mac(result.mac_algorithm, keys.monitor, change):
+            expected = secauth.mac(result.mac_algorithm, keys.monitor, change)
+            if not result.mac or not hmac.compare_digest(result.mac, expected):
                 raise AuthFailed(
                     "the outstation accepted the session keys but its reply is not signed with them, "
                     "so it cannot be trusted"

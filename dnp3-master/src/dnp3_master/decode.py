@@ -115,6 +115,7 @@ KIND_LABELS = {
     "ai": "Analog Input",
     "ao": "Analog Output Status",
     "octet": "Octet String",
+    "secstat": "Security Statistic",
 }
 
 COMMAND_STATUS = {
@@ -187,7 +188,31 @@ GROUP_NAMES = {
     50: "Time and Date",
     110: "Octet String",
     111: "Octet String Event",
+    121: "Security Statistic",
+    122: "Security Statistic Event",
 }
+
+SECURITY_STATS = {(121, 1): False, (122, 1): False, (122, 2): True}
+SECURITY_STAT_NAMES = [
+    "Unexpected messages",
+    "Authorization failures",
+    "Authentication failures",
+    "Reply timeouts",
+    "Rekeys due to authentication failure",
+    "Total messages sent",
+    "Total messages received",
+    "Critical messages sent",
+    "Critical messages received",
+    "Discarded messages",
+    "Error messages sent",
+    "Error messages received",
+    "Successful authentications",
+    "Session key changes",
+    "Failed session key changes",
+    "Update key changes",
+    "Failed update key changes",
+    "Rekeys due to restarts",
+]
 
 AUTH_GROUP = 120
 AUTH_OBJECTS = {
@@ -210,6 +235,7 @@ AUTH_OBJECTS = {
 AUTH_FIXED = {3: 6, 4: 2}
 
 MAC_ALGORITHMS = {
+    0: "none, no MAC value in this message",
     1: "HMAC-SHA-1 truncated to 4 octets",
     2: "HMAC-SHA-1 truncated to 10 octets",
     3: "HMAC-SHA-256 truncated to 8 octets",
@@ -919,6 +945,28 @@ class FrameDecoder:
             if time_raw:
                 shown = format_time(when) if when else "relative time, no common time of occurrence before it"
                 node.add("Time", shown, time_raw)
+            return cto
+
+        if key in SECURITY_STATS:
+            timed = SECURITY_STATS[key]
+            data, raw = cursor.take(13 if timed else 7)
+            flags = data[0]
+            association, value = struct.unpack("<HI", data[1:7])
+            when = _dnp_time(data[7:13]) if timed else None
+            measurement = Measurement("secstat", index, value, flags, when, group == 122, group, variation)
+            frame.measurements.append(measurement)
+            name = SECURITY_STAT_NAMES[index] if index < len(SECURITY_STAT_NAMES) else "statistic"
+            text = f"{value}  ({name})"
+            if measurement.flag_text:
+                text += f"  [{measurement.flag_text}]"
+            node = header.add(f"[{index}]", text, index_raw + raw)
+            if index_raw:
+                node.add("Index", f"{index} ({name})", index_raw)
+            node.add("Flags", f"0x{flags:02X} ({measurement.flag_text or 'none set'})", raw[:1])
+            node.add("Association ID", str(association), raw[1:3])
+            node.add("Count", str(value), raw[3:7])
+            if timed:
+                node.add("Time", format_time(when) or "out of range", raw[7:13])
             return cto
 
         if key == (12, 1):

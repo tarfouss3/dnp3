@@ -30,14 +30,14 @@ from PyQt6.QtWidgets import (
 
 from . import secauth
 from .commands import pulse_defaults
-from .decode import KIND_LABELS, DecodedFrame, Measurement, Node, format_time
+from .decode import KIND_LABELS, SECURITY_STAT_NAMES, DecodedFrame, Measurement, Node, format_time
 from .discovery import ALL_PORTS, DEFAULT_PORT, MAX_HOSTS, MAX_HOSTS_ALL_PORTS, local_networks, parse_ports, parse_targets
 from .theme import Theme, mono_font
 
 MAX_ROWS = 5000
 MAX_ADDRESS = 65519
 POINT_GROUPS = ["bi", "bo", "counter", "ai", "ao"]
-EXTRA_GROUPS = ["dbi", "frozen", "octet"]
+EXTRA_GROUPS = ["dbi", "frozen", "octet", "secstat"]
 GROUP_TITLES = {
     "bi": "Binary Inputs",
     "bo": "Binary Output Status",
@@ -47,6 +47,7 @@ GROUP_TITLES = {
     "dbi": "Double-bit Binary Inputs",
     "frozen": "Frozen Counters",
     "octet": "Octet Strings",
+    "secstat": "Security Statistics",
 }
 ROLE = Qt.ItemDataRole.UserRole
 
@@ -145,6 +146,9 @@ class PointsPanel(QWidget):
                 group = self._group(m.kind)
                 item = _IndexItem([str(m.index)])
                 item.setData(0, ROLE, key)
+                if m.kind == "secstat" and m.index < len(SECURITY_STAT_NAMES):
+                    for column in range(2):
+                        item.setToolTip(column, SECURITY_STAT_NAMES[m.index])
                 group.addChild(item)
                 self.items[key] = item
                 touched.add(m.kind)
@@ -653,9 +657,14 @@ class SecureAuthDialog(QDialog):
         self.key_edit = QLineEdit(key_text)
         self.key_edit.setFont(mono_font())
         self.key_edit.setPlaceholderText("32 hex digits for AES-128 or 64 for AES-256")
+        self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.show_key = QCheckBox("Show")
+        key_row = QHBoxLayout()
+        key_row.addWidget(self.key_edit, 1)
+        key_row.addWidget(self.show_key)
         form = QFormLayout()
         form.addRow("User number", self.user)
-        form.addRow("Update key", self.key_edit)
+        form.addRow("Update key", key_row)
         self.status = QLabel("")
         self.status.setWordWrap(True)
         self.status.setMinimumHeight(self.status.fontMetrics().lineSpacing() * 2)
@@ -675,6 +684,7 @@ class SecureAuthDialog(QDialog):
         layout.addWidget(self.status)
         layout.addLayout(buttons)
         self.enabled.toggled.connect(self._toggled)
+        self.show_key.toggled.connect(self._show_key)
         self.ok.clicked.connect(self._accept)
         self.cancel.clicked.connect(self.reject)
         self._toggled(enabled)
@@ -682,7 +692,11 @@ class SecureAuthDialog(QDialog):
     def _toggled(self, enabled: bool) -> None:
         self.user.setEnabled(enabled)
         self.key_edit.setEnabled(enabled)
+        self.show_key.setEnabled(enabled)
         self.status.setText("")
+
+    def _show_key(self, shown: bool) -> None:
+        self.key_edit.setEchoMode(QLineEdit.EchoMode.Normal if shown else QLineEdit.EchoMode.Password)
 
     def _accept(self) -> None:
         if self.enabled.isChecked():

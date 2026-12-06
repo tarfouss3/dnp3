@@ -8,7 +8,7 @@ from PyQt6.QtWidgets import QApplication
 from dnp3_master.app import MainWindow
 
 B, OUT = sys.argv[1], sys.argv[2]
-PORT = 20030
+PORT = 20034
 app = QApplication([])
 app.setStyle("Fusion")
 fails = 0

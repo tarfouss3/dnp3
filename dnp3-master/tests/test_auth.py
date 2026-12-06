@@ -98,3 +98,31 @@ def test_aggressive_mode_keeps_the_command_between_the_two_objects():
 def test_short_challenge_is_flagged_not_crashed():
     frame = decode(0x83, free(1, b"\x05\x00\x00"), True)
     assert not frame.valid
+
+
+def test_security_statistics_are_decoded():
+    objects = bytes([121, 1, 0x00, 5, 6]) + bytes([0x01]) + struct.pack("<HI", 0, 42) + bytes([0x01]) + struct.pack("<HI", 0, 7)
+    frame = decode(0x81, objects + bytes([30, 2, 0x00, 0, 0, 0x01, 9, 0]), True)
+    assert frame.valid
+    stats = [(m.kind, m.index, m.value, m.event) for m in frame.measurements if m.kind == "secstat"]
+    assert stats == [("secstat", 5, 42, False), ("secstat", 6, 7, False)]
+    assert [(m.kind, m.index, m.value) for m in frame.measurements if m.kind == "ai"] == [("ai", 0, 9)]
+    application = next(node for node in frame.tree if node.name == "Application Layer")
+    header = next(node for node in application.children if node.name.startswith("Object g121v1"))
+    first = next(child for child in header.children if child.name == "[5]")
+    assert first.value == "42  (Total messages sent)  [ONLINE]"
+    assert {child.name: child.value for child in first.children}["Association ID"] == "0"
+
+
+def test_security_statistic_events_carry_a_time():
+    objects = bytes([122, 2, 0x17, 1, 2]) + bytes([0x01]) + struct.pack("<HI", 3, 1) + TIME
+    frame = decode(0x82, objects, True)
+    assert frame.valid
+    assert [(m.kind, m.index, m.value, m.event) for m in frame.measurements] == [("secstat", 2, 1, True)]
+    assert frame.measurements[0].time is not None
+
+
+def test_key_status_without_a_mac_names_the_algorithm():
+    status = struct.pack("<IHBBBH", 1, 1, 1, 2, 0, 4) + bytes.fromhex("a1a2a3a4")
+    frame = decode(0x83, free(5, status), True)
+    assert fields(frame)["MAC algorithm"] == "0 (none, no MAC value in this message)"
