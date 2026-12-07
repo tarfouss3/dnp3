@@ -13,7 +13,7 @@ protocol code is changed.
 ```console
 $ git clone https://github.com/dnp3/opendnp3.git
 $ cd opendnp3 && git checkout 2.1.0-RC5
-$ git apply /path/to/dnp3/dev/secauth-reference/opendnp3-2.1.0-RC5.patch
+$ git apply /path/to/dnp3-master/dev/secauth-reference/opendnp3-2.1.0-RC5.patch
 $ curl -sL https://github.com/chriskohlhoff/asio/archive/refs/tags/asio-1-10-8.tar.gz | tar xz
 $ mkdir build && cd build
 $ cmake .. -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DSECAUTH=ON -DDEMO=ON -DSTATICLIBS=ON \

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dnp3-master"
-version = "0.1.1"
+version = "0.1.2"
 description = "Desktop GUI DNP3 master with a field by field frame decoder"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -35,9 +35,9 @@ dev = ["pytest>=8", "yadnp3>=3.2"]
 dnp3-master = "dnp3_master.app:main"
 
 [project.urls]
-Homepage = "https://github.com/tarfouss3/dnp3"
-Repository = "https://github.com/tarfouss3/dnp3"
-Issues = "https://github.com/tarfouss3/dnp3/issues"
+Homepage = "https://github.com/tarfouss3/dnp3-master"
+Repository = "https://github.com/tarfouss3/dnp3-master"
+Issues = "https://github.com/tarfouss3/dnp3-master/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/dnp3_master"]
