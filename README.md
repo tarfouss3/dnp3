@@ -8,6 +8,8 @@ link a control centre (the master) with remote sites (the outstations). Most
 sites run it without authentication, so the same messages that read a tank
 level or start a pump can be sent by anyone who can reach the outstation.
 
+[![A one minute tour of dnp3-master](dnp3-master/docs/demo.gif)](dnp3-master/docs/demo.mp4)
+
 ## Contents
 
 | Path | What it is |

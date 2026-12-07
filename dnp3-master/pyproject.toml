@@ -36,9 +36,14 @@ dnp3-master = "dnp3_master.app:main"
 
 [project.urls]
 Homepage = "https://github.com/tarfouss3/dnp3"
+Repository = "https://github.com/tarfouss3/dnp3"
+Issues = "https://github.com/tarfouss3/dnp3/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/dnp3_master"]
+
+[tool.hatch.build.targets.sdist]
+exclude = ["docs"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

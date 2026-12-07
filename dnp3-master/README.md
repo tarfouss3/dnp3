@@ -4,7 +4,12 @@ A desktop GUI DNP3 master for Linux. Enter a host, a port and two addresses,
 then poll an outstation, watch its points and events, send commands, and read
 every frame decoded field by field.
 
-![dnp3-master](docs/dnp3-master.png)
+[![A one minute tour of dnp3-master](https://raw.githubusercontent.com/tarfouss3/dnp3/main/dnp3-master/docs/demo.gif)](https://github.com/tarfouss3/dnp3/blob/main/dnp3-master/docs/demo.mp4)
+
+A one minute tour, recorded from the tool against two test outstations. Click
+it for the full size video.
+
+![dnp3-master](https://raw.githubusercontent.com/tarfouss3/dnp3/main/dnp3-master/docs/dnp3-master.png)
 
 It does for DNP3 what `opcua-client` does for OPC UA: it replaces a page of
 Python with a window, so the protocol itself is what you look at.
@@ -76,7 +81,7 @@ Press **Discover** when you do not know where the outstation is.
 - **Addresses to try on a silent port.** The range of outstation addresses to
   ask when an open port sends nothing on its own.
 
-![Discover](docs/discover.png)
+![Discover](https://raw.githubusercontent.com/tarfouss3/dnp3/main/dnp3-master/docs/discover.png)
 
 Every open port gets the same check as Find Address, so a result is a
 confirmed DNP3 outstation with its address, not just an open port. A port that
@@ -126,7 +131,7 @@ Press **Find Address** before connecting.
 2. If nothing arrives, it sends Request Link Status to every address in the
    range and waits for the one that answers.
 
-![Find Address](docs/find-address.png)
+![Find Address](https://raw.githubusercontent.com/tarfouss3/dnp3/main/dnp3-master/docs/find-address.png)
 
 While a search runs the button reads **Stop**. Closing the dialog stops the
 search as well, and Connect stays disabled until it has ended.
@@ -134,7 +139,7 @@ search as well, and Connect stays disabled until it has ended.
 The whole search is visible in the frame view: every Request Link Status that
 went out, and the one Link Status that came back.
 
-![Find Address in the frame view](docs/find-address-frames.png)
+![Find Address in the frame view](https://raw.githubusercontent.com/tarfouss3/dnp3/main/dnp3-master/docs/find-address-frames.png)
 
 ### Points
 
@@ -177,7 +182,7 @@ Select a Binary Output Status or Analog Output Status row and the command panel
 picks up its index. Choose the operation and the mode, then press **Send
 Command**.
 
-![Command status](docs/command-status.png)
+![Command status](https://raw.githubusercontent.com/tarfouss3/dnp3/main/dnp3-master/docs/command-status.png)
 
 The result line shows the status of each step. The same status is in the frame
 view, in the last byte of the object the outstation echoes back.
@@ -203,7 +208,7 @@ The Events tab lists every event with the time it arrived, where it came from
 (an unsolicited response or a poll), the point, the value, the flags and the
 object it was carried in.
 
-![Events](docs/events.png)
+![Events](https://raw.githubusercontent.com/tarfouss3/dnp3/main/dnp3-master/docs/events.png)
 
 A DNP3 response does not say which class an event belongs to, so the log shows
 the source instead.
@@ -219,7 +224,7 @@ Authentication** and enter the user number and the update key that are
 configured on the outstation. The key is 32 hex digits for AES-128 or 64 for
 AES-256. It is kept in memory only and is never saved.
 
-![Secure Authentication settings](docs/secure-auth.png)
+![Secure Authentication settings](https://raw.githubusercontent.com/tarfouss3/dnp3/main/dnp3-master/docs/secure-auth.png)
 
 What happens then:
 
@@ -342,4 +347,4 @@ $ .venv/bin/pytest
 
 ## License
 
-MIT, see [`LICENSE`](LICENSE).
+MIT, see [`LICENSE`](https://github.com/tarfouss3/dnp3/blob/main/LICENSE).
