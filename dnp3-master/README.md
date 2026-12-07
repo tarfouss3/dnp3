@@ -219,6 +219,8 @@ Authentication** and enter the user number and the update key that are
 configured on the outstation. The key is 32 hex digits for AES-128 or 64 for
 AES-256. It is kept in memory only and is never saved.
 
+![Secure Authentication settings](docs/secure-auth.png)
+
 What happens then:
 
 - On connect the master asks for the session key status, creates a control and
@@ -337,3 +339,7 @@ $ python3 -m venv .venv
 $ .venv/bin/pip install -e ".[dev]"
 $ .venv/bin/pytest
 ```
+
+## License
+
+MIT, see [`LICENSE`](LICENSE).
