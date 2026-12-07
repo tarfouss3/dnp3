@@ -47,12 +47,19 @@ Python with a window, so the protocol itself is what you look at.
 Python 3.11 or newer.
 
 ```console
-$ git clone https://github.com/tarfouss3/dnp3
-$ cd dnp3/dnp3-master
-$ pipx install .
+$ pipx install dnp3-master
 $ dnp3-master
 ```
 
+Or from the source:
+
+```console
+$ git clone https://github.com/tarfouss3/dnp3
+$ cd dnp3/dnp3-master
+$ pipx install .
+```
+
+`pip3 install dnp3-master` and `uv tool install dnp3-master` work as well.
 Kali and other distributions that block a plain `pip install` work with `pipx`.
 If the window does not open and Qt complains about the `xcb` platform plugin,
 install its one missing library:
